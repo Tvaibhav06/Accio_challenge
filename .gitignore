@@ -24,3 +24,5 @@ frontend/dist/
 eval/reports/*.json
 eval/reports/*.md
 !eval/reports/.gitkeep
+
+./1797841775583-dellivery_pack_v1.1.zip

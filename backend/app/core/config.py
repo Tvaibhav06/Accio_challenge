@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     key_encryption_secret: str = Field(default="dev-insecure-encryption-secret-change-in-prod")
     jwt_secret: str = Field(default="dev-insecure-jwt-secret-change-in-prod-32bytes")
 
+    # LLM Provider Adapter
+    llm_provider: str = Field(default="local")  # local | gemini | openai
+    llm_model: str = Field(default="deterministic-v1")
+    llm_api_key: str = Field(default="")
+    openai_base_url: str = Field(default="https://api.openai.com/v1")
+    llm_timeout_seconds: float = Field(default=6.0)
+
     # Feature flags
     enable_eval_hooks: bool = Field(default=True)
     demo_auth_enabled: bool = Field(default=True)

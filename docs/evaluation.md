@@ -51,6 +51,7 @@ Fault-injection scenarios executed via `pytest` + `/eval/harness`:
   * Total tokens, average cost/conversation, and **cost per rescued shipment** (vs. `₹10` target).
   * Explicit list of failing `conversation_id`s with diffs for regression tracking.
 * **Benchmarking Gate (Day 2):** Run the 300-conversation harness across candidate compact models (e.g., `gemini-2.5-flash` vs. `gpt-4o-mini`) and record measured numbers before locking the default `LLM_MODEL` in `.env.example` / `deployment.md`.
+  * *Measured Day 2 Offline Baseline (`local` / `deterministic-v1`, `eval/reports/day2_eval_local.md`):* `300/300` passed (`100.0%` outcome accuracy, `100.0%` field accuracy, `100.0%` language/script parity, `0` PII leaks, `0` safety violations, `p50=140ms`, `p95=188ms`, `₹0.00` LLM cost / `₹0.15` projected WA cost per rescued shipment). Live 2-model external LLM comparison (`--provider gemini` vs. `--provider openai`) awaits external API keys (`LLM_API_KEY`) in `.env`; both provider adapters are verified against mock HTTPX transports.
 
 ---
 
