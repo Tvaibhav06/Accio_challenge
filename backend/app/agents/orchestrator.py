@@ -56,6 +56,7 @@ from app.models.tables import (
     TimelineEvent,
     Message,
 )
+from app.services.events import TenantEventBus
 from app.services.tms_outbox import TmsOutboxService, WriteClaimConflictError
 from app.workers.job_queue import JobQueueService
 
@@ -94,6 +95,7 @@ class ConversationOrchestrator:
         llm_adapter: LLMAdapter,
         job_queue: JobQueueService,
         settings: Settings,
+        event_bus: TenantEventBus | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._tms = tms_client
@@ -102,6 +104,7 @@ class ConversationOrchestrator:
         self._jobs = job_queue
         self._settings = settings
         self._encryptor = FieldEncryptor(settings.key_encryption_secret)
+        self._events = event_bus
         self._conv_locks: dict[uuid.UUID, asyncio.Lock] = {}
 
     def _lock_for(self, conv_id: uuid.UUID) -> asyncio.Lock:
