@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     # Feature flags
     enable_eval_hooks: bool = Field(default=True)
     demo_auth_enabled: bool = Field(default=True)
+    enable_simulator_ndr_create: bool = Field(default=True)
 
     # Polling, Reconciliation & Rate-Limit Budget
     poll_interval_seconds: int = Field(default=60)

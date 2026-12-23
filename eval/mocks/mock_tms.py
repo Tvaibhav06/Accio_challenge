@@ -92,6 +92,9 @@ class MockEvalTms:
         if path == "/health":
             return httpx.Response(200, json={"ok": True})
 
+        if path == "/v1/webhooks" and request.method == "POST":
+            return httpx.Response(200, json={"url": body.get("url")})
+
         if path == "/v1/ndr":
             awb = query.get("awb")
             if awb:
