@@ -144,18 +144,19 @@ class TenantService:
                     is_ephemeral=False,
                 )
 
-    async def get_active_credential_for_tenant(self, tenant_id: uuid.UUID) -> ResolvedCredential | None:
+    async def get_active_credential_for_tenant(
+        self, tenant_id: uuid.UUID, *, include_ephemeral: bool = True
+    ) -> ResolvedCredential | None:
         now = dt.datetime.now(dt.timezone.utc)
         async with self._session_factory() as session:
+            stmt = select(TenantCredential).where(
+                TenantCredential.tenant_id == tenant_id,
+                TenantCredential.revoked_at.is_(None),
+            )
+            if not include_ephemeral:
+                stmt = stmt.where(TenantCredential.is_ephemeral.is_(False))
             cred = (
-                await session.execute(
-                    select(TenantCredential)
-                    .where(
-                        TenantCredential.tenant_id == tenant_id,
-                        TenantCredential.revoked_at.is_(None),
-                    )
-                    .order_by(TenantCredential.created_at.desc())
-                )
+                await session.execute(stmt.order_by(TenantCredential.created_at.desc()))
             ).scalars().first()
             if cred is None:
                 return None

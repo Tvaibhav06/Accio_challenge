@@ -100,6 +100,8 @@ Every customer turn (whether from `/api/eval/*` or `/api/simulator/*`) runs acro
 
 ---
 
-## 4. Real-Time Updates (SSE + Fallback)
-* Authenticated `GET /api/sse/ops?tenant_id=...` streams typed JSON events (`ndr.ingested`, `message.created`, `conversation.updated`, `escalation.created`, `tms_write.updated`, `metrics.updated`).
-* Frontend `EventSource` client tracks `lastEventId`; on disconnect or proxy drop, switches automatically to `4s` polling against `GET /api/ops/shipments` and `GET /api/ops/metrics` until SSE reconnects.
+## 4. Real-Time Updates (SSE + Fallback) & Cross-Process Bridge
+* Authenticated `GET /api/sse/ops` streams typed JSON events (`ndr.ingested`, `message.created`, `conversation.updated`, `escalation.created`, `tms_write.updated`, `metrics.updated`).
+* Cross-process event delivery (`services/events.py`): `TenantEventBus` bridges the FastAPI web process and standalone `workers/runner.py` daemon via PostgreSQL `NOTIFY` / `LISTEN` on channel `ops_events` (preserving the strict 14-table schema without adding Redis or Kafka).
+* `WorkerRunner` (`workers/runner.py`) records `worker_heartbeat`, `incremental_poll`, and `full_reconcile` state rows in `scheduled_jobs` (`status = 'worker_state'`), retries unsynced `opt_outs`, processes `no_reply_reminder` / `no_reply_escalate` / `reconcile_write` jobs via `FOR UPDATE SKIP LOCKED`, and cleans expired ephemeral credentials.
+* Frontend `EventSource` client tracks `Last-Event-ID`; on disconnect or proxy drop, switches automatically to `4s` polling against `GET /api/ops/shipments` and `GET /api/ops/metrics` until SSE reconnects.

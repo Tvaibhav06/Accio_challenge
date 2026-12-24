@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -66,7 +66,8 @@ def create_app(
         outbox = TmsOutboxService(session_factory, tms_client, cfg)
         llm_adapter = LLMAdapter(cfg, transport=llm_transport)
         job_queue = JobQueueService(session_factory)
-        event_bus = TenantEventBus()
+        event_bus = TenantEventBus(session_factory=session_factory)
+        await event_bus.start_pg_listener(cfg.database_url)
         orchestrator = ConversationOrchestrator(
             session_factory=session_factory,
             tms_client=tms_client,
@@ -99,12 +100,28 @@ def create_app(
 
         logger.info("backend_started", enable_eval_hooks=cfg.enable_eval_hooks, llm_provider=cfg.llm_provider)
         yield
+        await event_bus.stop_pg_listener()
         await llm_adapter.aclose()
         await tms_client.aclose()
         await engine.dispose()
         logger.info("backend_stopped")
 
     application = FastAPI(title="Dellivery NDR Rescue API", version="0.3.0", lifespan=lifespan)
+
+    @application.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        is_https = (
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+        )
+        if is_https:
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return resp
+
     origins = [o.strip() for o in cfg.cors_origins.split(",") if o.strip()]
     application.add_middleware(
         CORSMiddleware,

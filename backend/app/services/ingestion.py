@@ -158,7 +158,7 @@ class IngestionService:
                 )
 
         if self._events and is_new_ndr:
-            self._events.publish(
+            await self._events.apublish(
                 tenant_id,
                 "ndr.ingested",
                 {"awb": awb, "ndr_id": ndr_id, "brand": brand_name},
@@ -201,5 +201,5 @@ class IngestionService:
                     delivery_telemetry_source="simulated",
                 )
         if self._events and new_ndrs > 0:
-            self._events.publish(tenant_id, "metrics.updated", {"source": "poll", "new_ndrs": new_ndrs})
+            await self._events.apublish(tenant_id, "metrics.updated", {"source": "poll", "new_ndrs": new_ndrs})
         return {"fetched": ingested, "new_ndrs": new_ndrs}

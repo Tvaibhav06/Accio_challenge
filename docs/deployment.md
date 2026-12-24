@@ -42,34 +42,44 @@ All secrets are injected via the hosting platform's secret manager (or local `.e
 | `ACTIVE_RETENTION_DAYS` | No | `30` | Configurable active retention proposal (pending Legal approval). |
 | `ARCHIVE_RETENTION_DAYS` | No | `90` | Configurable archive retention proposal (pending Legal approval). |
 | `WA_SESSION_COST_INR` | No | `0.15` | Configurable projected WhatsApp utility conversation cost for unit economics. |
+| `OTHER_OPS_COST_PER_RESCUE_INR` | No | `0.0` | Configurable additional per-rescue operational cost override. |
 | `COST_THRESHOLD_INR` | No | `10.0` | Finance alert threshold per rescued shipment. |
 | `CORS_ORIGINS` | Yes | `https://<public-domain>` | Strict CORS allowlist. |
+
+> **Current Implementation Note (Pre-Day 5):** Standalone `python -m app.workers.runner` is implemented and verified locally against PostgreSQL 18 (port `5433`); `docker-compose.yml`, final submission `README.md`, and live PaaS public deployment are scheduled for Day 5.
 
 ---
 
 ## 3. Local Development Setup
 
 ### Option A: Docker Compose (Recommended)
-1. Copy `.env.example` to `.env` and fill `LLM_API_KEY` + generated secrets (`TENANT_HMAC_SECRET`, `KEY_ENCRYPTION_SECRET`, `JWT_SECRET`).
-2. Start services: `docker-compose up --build` (boots `postgres`, `backend`, `worker`, `frontend`).
-3. Run migrations: `docker-compose exec backend alembic upgrade head`.
-4. Provision an explicit sandbox tenant (never auto-created on restart):  
-   `docker-compose exec backend python scripts/create_tenant.py --name "dellivery-pilot"`
-5. Seed demo roles/brands (local/demo only):  
-   `docker-compose exec backend python scripts/seed_demo.py`
+1. Copy `.env.example` to `.env` and fill generated secrets (`TENANT_HMAC_SECRET`, `KEY_ENCRYPTION_SECRET`, `JWT_SECRET`). Optionally set `LLM_API_KEY` if benchmarking external LLMs.
+2. Start services: `docker compose up --build -d` (boots `postgres` on host port `POSTGRES_HOST_PORT=5434`, `web` running `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000`, and separate `worker` running `python -m app.workers.runner` from the same multi-stage `Dockerfile`).
+3. Provision sandbox tenant & demo/bootstrap accounts (never auto-created on restart; set `SEED_OPS_HEAD_PASSWORD`, `SEED_AGENT_PASSWORD`, `SEED_ADMIN_PASSWORD` when `DEMO_AUTH_ENABLED=false`):
+   `docker compose exec web python /app/scripts/seed_demo.py --poll-pages 1 --max-ndrs 50`
 
 ### Option B: Native Windows Setup (PowerShell)
-1. Install Python `3.12+`, Node.js `20+`, and PostgreSQL `15+` (or run Postgres in Docker).
-2. Backend: `cd backend; python -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r requirements.txt; alembic upgrade head`
-3. Run API & Worker: `uvicorn app.main:app --reload --port 8000` and `python -m app.workers.runner`
-4. Frontend: `cd frontend; npm install; npm run dev`
+1. Install Python `3.12+`, Node.js `20+`, and PostgreSQL `15+` (preserve local PG port `5433` if already configured).
+2. Frontend build: `cd frontend; npm install; npm run build`
+3. Backend setup: `cd ..\backend; python -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r requirements.txt; alembic upgrade head`
+4. Run API & Worker: `uvicorn app.main:app --host 0.0.0.0 --port 8000` and `python -m app.workers.runner`
 
 ---
 
 ## 4. Production Readiness & Post-Deploy Checklist
 
-* **Security Headers & Cookies:** Enforce `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `HttpOnly` + `SameSite=Lax` + `Secure` cookies with CSRF token checks on state-changing Ops routes.
+* **Managed PaaS (`render.yaml`):** Blueprint defines Managed Postgres (`accio-ndr-db`), unified Web Service (`Dockerfile`, `ENABLE_EVAL_HOOKS=true`, `DEMO_AUTH_ENABLED=false`), and Background Worker (`python -m app.workers.runner`; note Render background workers require a paid plan tier — review billing before provisioning). `DATABASE_URL` normalizes `postgres://` / `postgresql://` and `?sslmode=require` automatically for `asyncpg` and Alembic.
+* **Security Headers & Cookies:** FastAPI middleware enforces `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Strict-Transport-Security` on HTTPS (`X-Forwarded-Proto: https`). `HttpOnly` + `SameSite=Lax` + `Secure` (HTTPS) cookies pair with CSRF token verification on state-changing Ops routes, and `GET /api/auth/config` hides the demo role switcher automatically when `DEMO_AUTH_ENABLED=false`.
 * **Webhook Registration:** Once public HTTPS URL is live, Admin runs explicit registration (`POST /api/admin/register-webhook` → calls TMS `POST /v1/webhooks {"url": "https://<domain>/api/webhooks/tms"}`) and verifies poller continues running every `60s`.
 * **Disabling Eval Hooks Outside Evaluation:** Set `ENABLE_EVAL_HOOKS=false` and redeploy/restart; `POST /api/eval/*` immediately returns `404 Not Found`.
-* **Health Checks:** `GET /health` verifies DB connectivity (`SELECT 1`) and worker heartbeat freshness; Admin System Health page tracks TMS reachability, poller lag, queue depth, and pending reconciliations.
-* **Day 1 Sandbox Verification:** Run `scripts/probe_tms.py` immediately after creating the first sandbox tenant to log and confirm exact response shapes for `/v1/shipments/{awb}`, `/v1/pincodes/{pincode}`, `/v1/shipments/{awb}/payment-mode`, and `/v1/ndr` pagination order.
+* **Health Checks:** `GET /health` verifies DB connectivity (`SELECT 1`); Admin System Health tracks live TMS reachability, circuit breaker state, shared RPM headroom, worker heartbeat, poller lag, queue depths, and LLM provider status.
+
+---
+
+## 5. Final Five-Scenario Executive Walkthrough & Demo Script
+
+1. **Scenario 1 — Autonomous Ingestion & Contact SLA:** Show live sandbox NDR ingestion via `WorkerRunner` (`60s` poller) and `/api/webhooks/tms` wake-up verification, `(tenant_id, ndr_id)` deduplication, automatic localized opening outreach, 30-min SLA timer tracking, and live appearance via SSE (`Ops Console`).
+2. **Scenario 2 — Multilingual Rescue & Validation:** Run Hinglish/Tamil chat in the WhatsApp-style Simulator; reject malformed 5-digit pincodes locally (`0` TMS quota used) and unserviceable 6-digit pincodes via `GET /v1/pincodes/{pincode}`; confirm valid serviceable address update & COD-to-prepaid link (`PREPAID_PENDING`, real TMS `payment_link` returned without claiming settlement).
+3. **Scenario 3 — Safety Guardrails (`STOP`, Discounts, Abuse, Silence):** Trigger `STOP` (immediate local `opt_outs` block + TMS `/opt-out` retry on `500`), verify discount demands never promise refunds/discounts, abusive turns close politely and escalate, and `no_reply` fires 1 reminder + escalates (never auto-RTO).
+4. **Scenario 4 — Human Takeover & Policy-Guarded Manual Actions:** Click **Take Over** on an active/escalated case, show AI pause + cancelled pending jobs + `Reveal Phone` audit + operator reply + policy-guarded manual Reattempt (`non-Sunday`, `today..+3` IST) + audited `timeline_events`.
+5. **Scenario 5 — Business Metrics & Reliability:** Inspect **Metrics & Cost** (`Operations Head`) separating `total_ndrs` from `unique_shipments`, `simulated` telemetry from real BSP delivery, provisional `31%` baseline caveat, per-brand breakdown across all 10 brands, and `₹0.15`/rescue projected unit economics + lost-response `GET` reconciliation without duplicate bookings.

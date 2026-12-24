@@ -75,7 +75,7 @@ _OFF_TOPIC_RE = re.compile(
 
 # Positive & Negative confirmations
 _POS_CONFIRM_RE = re.compile(
-    r"^\s*(?:yes[\s,]*correct|yes|correct|confirm|confirmed|yep|yeah|sure|ok|okay|"
+    r"^\s*(?:yes[\s,]*(?:correct|confirm|confirmed|sure|ok)|yes|correct|confirm|confirmed|yep|yeah|sure|ok|okay|"
     r"haan[\s,]*sahi\s+hai|sahi\s+hai|haan|haanji|theek\s+hai|thik\s+hai|kar\s+do|kardo|bhej\s+do|"
     r"हाँ[\s,]*सही\s+है|हाँ|सही\s+है|ठीक\s+है|कर\s+दीजिए|"
     r"ஆம்[\s,]*சரி|ஆம்|சரி)[\s!.,?]*$",

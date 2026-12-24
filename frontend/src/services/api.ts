@@ -63,6 +63,7 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const authApi = {
+  config: () => apiRequest<{ demo_auth_enabled: boolean; enable_eval_hooks: boolean }>("/api/auth/config"),
   me: () => apiRequest<AuthUser>("/api/auth/me"),
   loginPassword: (email: string, password: string) =>
     apiRequest<AuthUser>("/api/auth/login", {
@@ -153,7 +154,14 @@ export const opsApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  metrics: () => apiRequest<OpsMetrics>("/api/ops/metrics"),
+  metrics: (filters?: { brand?: string; date_from?: string; date_to?: string }) => {
+    const params = new URLSearchParams();
+    if (filters?.brand) params.set("brand", filters.brand);
+    if (filters?.date_from) params.set("date_from", filters.date_from);
+    if (filters?.date_to) params.set("date_to", filters.date_to);
+    const qs = params.toString();
+    return apiRequest<OpsMetrics>(qs ? `/api/ops/metrics?${qs}` : "/api/ops/metrics");
+  },
 };
 
 export const simulatorApi = {

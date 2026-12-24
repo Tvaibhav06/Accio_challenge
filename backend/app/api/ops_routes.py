@@ -1196,15 +1196,21 @@ async def execute_manual_tms_action(
 @router.get("/api/ops/metrics")
 async def get_ops_metrics(
     request: Request,
+    brand: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     user: AuthenticatedUser = Depends(require_roles("ops_head", "admin", "ndr_agent")),
 ) -> dict[str, Any]:
     settings: Settings = request.app.state.settings
     session_factory = request.app.state.session_factory
+    dt_from = _parse_iso_date(date_from, end_of_day=False) if date_from else None
+    dt_to = _parse_iso_date(date_to, end_of_day=True) if date_to else None
+    brand_filter = brand.strip().lower() if brand and brand.strip() else None
 
     async with session_factory() as session:
         shipments = (await session.execute(select(Shipment).where(Shipment.tenant_id == user.tenant_id))).scalars().all()
         brands_map = {b.id: b.name for b in (await session.execute(select(Brand).where(Brand.tenant_id == user.tenant_id))).scalars().all()}
-        ndrs = (await session.execute(select(NdrEvent).where(NdrEvent.tenant_id == user.tenant_id))).scalars().all()
+        all_ndrs = (await session.execute(select(NdrEvent).where(NdrEvent.tenant_id == user.tenant_id))).scalars().all()
         convs = (await session.execute(select(Conversation).where(Conversation.tenant_id == user.tenant_id))).scalars().all()
         writes = (await session.execute(select(TmsWriteAttempt).where(TmsWriteAttempt.tenant_id == user.tenant_id))).scalars().all()
         takeovers = (
@@ -1216,10 +1222,51 @@ async def get_ops_metrics(
             )
         ).scalars().all()
         costs = (await session.execute(select(CostRecord).where(CostRecord.tenant_id == user.tenant_id))).scalars().all()
+        outbound_msgs = (
+            await session.execute(
+                select(Message.conversation_id, Message.delivery_telemetry_source).where(
+                    Message.tenant_id == user.tenant_id,
+                    Message.direction == "outbound",
+                )
+            )
+        ).all()
+
+    sh_by_id = {s.id: s for s in shipments}
+    available_brands = sorted({brands_map.get(s.brand_id, "Dellivery") if s.brand_id else "Dellivery" for s in shipments})
+
+    # Apply brand & date range filters consistently at NDR-event level first, then derive shipment cohort
+    ndrs: list[NdrEvent] = []
+    for n in all_ndrs:
+        sh = sh_by_id.get(n.shipment_id)
+        bname = brands_map.get(sh.brand_id, "Dellivery") if sh and sh.brand_id else "Dellivery"
+        if brand_filter and bname.lower() != brand_filter:
+            continue
+        if dt_from and n.attempted_at < dt_from:
+            continue
+        if dt_to and n.attempted_at > dt_to:
+            continue
+        ndrs.append(n)
 
     total_ndrs = len(ndrs)
-    unique_shipments = len({n.shipment_id for n in ndrs})
+    scoped_shipment_ids = {n.shipment_id for n in ndrs}
+    scoped_ndr_ids = {n.id for n in ndrs}
+    unique_shipments = len(scoped_shipment_ids)
+
+    scoped_convs = [c for c in convs if c.shipment_id in scoped_shipment_ids and c.ndr_event_id in scoped_ndr_ids]
+    scoped_conv_ids = {c.id for c in scoped_convs}
+    conv_by_id = {c.id: c for c in scoped_convs}
+
     contacted_ndrs = sum(1 for n in ndrs if n.first_contacted_at is not None)
+    contacted_shipment_ids = {n.shipment_id for n in ndrs if n.first_contacted_at is not None}
+    for conv_id_val, _tel_src in outbound_msgs:
+        if conv_id_val in conv_by_id:
+            contacted_shipment_ids.add(conv_by_id[conv_id_val].shipment_id)
+    contacted_shipments = len(contacted_shipment_ids)
+    contacted_shipments_pct = round((contacted_shipments / unique_shipments) * 100.0, 2) if unique_shipments else 0.0
+
+    simulated_outbound = sum(1 for cid, src in outbound_msgs if cid in scoped_conv_ids and src == "simulated")
+    verified_provider_outbound = sum(1 for cid, src in outbound_msgs if cid in scoped_conv_ids and src == "provider_webhook")
+
     within_30m = sum(
         1
         for n in ndrs
@@ -1227,14 +1274,22 @@ async def get_ops_metrics(
     )
     sla_30m_pct = round((within_30m / total_ndrs) * 100.0, 2) if total_ndrs else 0.0
 
+    scoped_writes = [w for w in writes if w.shipment_id in scoped_shipment_ids]
     confirmed_rescued_sh = {
         w.shipment_id
-        for w in writes
+        for w in scoped_writes
         if w.status in _CONFIRMED_STATUSES and w.action_type in ("reattempt", "address", "payment_mode")
     }
     confirmed_rto_sh = {
-        w.shipment_id for w in writes if w.status in _CONFIRMED_STATUSES and w.action_type == "rto"
+        w.shipment_id for w in scoped_writes if w.status in _CONFIRMED_STATUSES and w.action_type == "rto"
     }
+    opted_out_sh = {
+        sid
+        for sid in scoped_shipment_ids
+        if (sh_by_id.get(sid) and sh_by_id[sid].opted_out)
+        or any(w.shipment_id == sid and w.action_type == "opt_out" and w.status in _CONFIRMED_STATUSES for w in scoped_writes)
+    }
+
     rescued_count = len(confirmed_rescued_sh)
     rto_count = len(confirmed_rto_sh)
     rescue_rate = round((rescued_count / unique_shipments) * 100.0, 2) if unique_shipments else 0.0
@@ -1242,91 +1297,165 @@ async def get_ops_metrics(
 
     reattempt_sh_ids = {
         w.shipment_id
-        for w in writes
+        for w in scoped_writes
         if w.status in _CONFIRMED_STATUSES and w.action_type == "reattempt"
     }
-    sh_by_id = {s.id: s for s in shipments}
     reattempts_delivered = sum(1 for sid in reattempt_sh_ids if sh_by_id.get(sid) and sh_by_id[sid].final_delivery_status == "delivered")
     reattempts_failed = sum(1 for sid in reattempt_sh_ids if sh_by_id.get(sid) and sh_by_id[sid].final_delivery_status in ("failed", "rto"))
     reattempts_awaiting = max(0, len(reattempt_sh_ids) - reattempts_delivered - reattempts_failed)
     known_outcomes = reattempts_delivered + reattempts_failed
     reattempt_success_pct = round((reattempts_delivered / known_outcomes) * 100.0, 2) if known_outcomes else None
 
-    resolved_convs = [c for c in convs if c.status in ("resolved_rescued", "resolved_rto", "opted_out", "closed")]
+    resolved_convs = [c for c in scoped_convs if c.status in ("resolved_rescued", "resolved_rto", "opted_out", "closed")]
+    resolved_shipments = len({c.shipment_id for c in resolved_convs})
     pending_cases = sum(
         1
-        for c in convs
+        for c in scoped_convs
         if c.status in ("awaiting_reply", "reminder_sent", "awaiting_confirmation", "executing_write", "pending_reconciliation", "escalated")
     )
     res_durations = [
-        (n.resolved_at - n.attempted_at).total_seconds() / 60.0
+        max(0.0, (n.resolved_at - n.attempted_at).total_seconds() / 60.0)
         for n in ndrs
         if n.resolved_at is not None
     ]
+    handling_durations = [
+        max(0.0, (n.resolved_at - n.first_contacted_at).total_seconds() / 60.0)
+        for n in ndrs
+        if n.resolved_at is not None and n.first_contacted_at is not None
+    ]
     median_res_min = round(statistics.median(res_durations), 2) if res_durations else None
+    median_handling_min = round(statistics.median(handling_durations), 2) if handling_durations else None
 
-    actual_llm_cost = round(float(sum(c.llm_cost_inr for c in costs)), 4)
+    scoped_costs = [c for c in costs if c.shipment_id in scoped_shipment_ids]
+    llm_input_tokens = sum(c.input_tokens for c in scoped_costs)
+    llm_output_tokens = sum(c.output_tokens for c in scoped_costs)
+    actual_llm_cost = round(float(sum(c.llm_cost_inr for c in scoped_costs)), 4)
     projected_wa_cost = round(rescued_count * settings.wa_session_cost_inr, 2)
-    infra_cost = round(float(sum(c.infra_cost_inr for c in costs)), 4)
-    total_cost = round(actual_llm_cost + projected_wa_cost + infra_cost, 4)
+    infra_cost = round(float(sum(c.infra_cost_inr for c in scoped_costs)), 4)
+    other_ops_cost = round(rescued_count * settings.other_ops_cost_per_rescue_inr, 4)
+    total_actual_cost = round(actual_llm_cost + infra_cost + other_ops_cost, 4)
+    total_cost = round(total_actual_cost + projected_wa_cost, 4)
     cost_per_rescue = round(total_cost / rescued_count, 2) if rescued_count else None
     rto_savings_min = rescued_count * 150
     rto_savings_max = rescued_count * 200
+    roi_min_pct = round(((rto_savings_min - total_cost) / total_cost) * 100.0, 1) if total_cost > 0 and rescued_count > 0 else None
+    roi_max_pct = round(((rto_savings_max - total_cost) / total_cost) * 100.0, 1) if total_cost > 0 and rescued_count > 0 else None
+    external_llm_benchmarked = bool(settings.llm_provider != "local" and settings.llm_api_key)
 
-    # Brand breakdown
+    # Brand breakdown with consistent shipment-level denominators and per-brand cost & resolution time
     brand_stats: dict[str, dict[str, Any]] = {}
     for n in ndrs:
         sh = sh_by_id.get(n.shipment_id)
         bname = brands_map.get(sh.brand_id, "Dellivery") if sh and sh.brand_id else "Dellivery"
-        entry = brand_stats.setdefault(bname, {"brand": bname, "total_ndrs": 0, "shipments": set(), "rescued": set(), "rto": set(), "sla_ok": 0})
+        entry = brand_stats.setdefault(
+            bname,
+            {
+                "brand": bname,
+                "total_ndrs": 0,
+                "shipments": set(),
+                "contacted_shipments": set(),
+                "rescued": set(),
+                "rto": set(),
+                "sla_ok": 0,
+                "res_durations": [],
+            },
+        )
         entry["total_ndrs"] += 1
         entry["shipments"].add(n.shipment_id)
+        if n.shipment_id in contacted_shipment_ids:
+            entry["contacted_shipments"].add(n.shipment_id)
         if n.first_contacted_at is not None and n.first_contacted_at <= n.sla_deadline_at:
             entry["sla_ok"] += 1
         if n.shipment_id in confirmed_rescued_sh:
             entry["rescued"].add(n.shipment_id)
         if n.shipment_id in confirmed_rto_sh:
             entry["rto"].add(n.shipment_id)
+        if n.resolved_at is not None:
+            entry["res_durations"].append(max(0.0, (n.resolved_at - n.attempted_at).total_seconds() / 60.0))
 
-    brand_breakdown = [
-        {
-            "brand": v["brand"],
-            "total_ndrs": v["total_ndrs"],
-            "unique_shipments": len(v["shipments"]),
-            "rescued_shipments": len(v["rescued"]),
-            "rto_shipments": len(v["rto"]),
-            "rescue_rate_pct": round(len(v["rescued"]) / len(v["shipments"]) * 100.0, 2) if v["shipments"] else 0.0,
-            "sla_30m_pct": round(v["sla_ok"] / v["total_ndrs"] * 100.0, 2) if v["total_ndrs"] else 0.0,
-        }
-        for v in sorted(brand_stats.values(), key=lambda x: -x["total_ndrs"])
-    ]
+    cost_by_shipment: dict[uuid.UUID, float] = {}
+    for c in scoped_costs:
+        cost_by_shipment[c.shipment_id] = cost_by_shipment.get(c.shipment_id, 0.0) + float(c.llm_cost_inr) + float(c.infra_cost_inr)
+
+    brand_breakdown = []
+    for v in sorted(brand_stats.values(), key=lambda x: -x["total_ndrs"]):
+        u_sh = len(v["shipments"])
+        resc_cnt = len(v["rescued"])
+        rto_cnt = len(v["rto"])
+        b_actual = sum(cost_by_shipment.get(sid, 0.0) for sid in v["shipments"])
+        b_total_cost = b_actual + resc_cnt * (settings.wa_session_cost_inr + settings.other_ops_cost_per_rescue_inr)
+        brand_breakdown.append(
+            {
+                "brand": v["brand"],
+                "total_ndrs": v["total_ndrs"],
+                "unique_shipments": u_sh,
+                "contacted_shipments": len(v["contacted_shipments"]),
+                "rescued_shipments": resc_cnt,
+                "rto_shipments": rto_cnt,
+                "rescue_rate_pct": round(resc_cnt / u_sh * 100.0, 2) if u_sh else 0.0,
+                "rto_rate_pct": round(rto_cnt / u_sh * 100.0, 2) if u_sh else 0.0,
+                "sla_30m_pct": round(v["sla_ok"] / v["total_ndrs"] * 100.0, 2) if v["total_ndrs"] else 0.0,
+                "cost_per_rescued_shipment_inr": round(b_total_cost / resc_cnt, 2) if resc_cnt else None,
+                "median_resolution_minutes": round(statistics.median(v["res_durations"]), 2) if v["res_durations"] else None,
+            }
+        )
 
     return {
         "total_ndrs": total_ndrs,
         "unique_shipments": unique_shipments,
         "contacted": contacted_ndrs,
+        "contacted_ndrs": contacted_ndrs,
+        "contacted_shipments": contacted_shipments,
+        "contacted_shipments_pct": contacted_shipments_pct,
+        "simulated_outbound_messages": simulated_outbound,
+        "verified_provider_outbound_messages": verified_provider_outbound,
+        "sla_30m_count": within_30m,
         "sla_30m_pct": sla_30m_pct,
         "resolved": len(resolved_convs),
+        "resolved_shipments": resolved_shipments,
         "rescued_shipments": rescued_count,
         "rescue_rate_pct": rescue_rate,
         "rto_shipments": rto_count,
         "rto_rate_pct": rto_rate,
+        "opted_out_shipments": len(opted_out_sh),
         "reattempts_scheduled": len(reattempt_sh_ids),
         "reattempts_awaiting_outcome": reattempts_awaiting,
         "reattempts_delivered": reattempts_delivered,
         "reattempts_failed": reattempts_failed,
         "reattempt_success_pct": reattempt_success_pct,
         "median_resolution_minutes": median_res_min,
-        "human_takeover_count": len({cid for cid in takeovers if cid is not None}),
+        "median_handling_minutes": median_handling_min,
+        "human_takeover_count": len({cid for cid in takeovers if cid in scoped_conv_ids}),
         "pending_cases": pending_cases,
+        "llm_input_tokens": llm_input_tokens,
+        "llm_output_tokens": llm_output_tokens,
         "actual_llm_cost_inr": actual_llm_cost,
+        "actual_simulator_messaging_cost_inr": 0.0,
         "projected_wa_cost_inr": projected_wa_cost,
         "infra_cost_inr": infra_cost,
+        "other_ops_cost_inr": other_ops_cost,
+        "total_actual_cost_inr": total_actual_cost,
         "total_cost_inr": total_cost,
         "cost_per_rescued_shipment_inr": cost_per_rescue,
         "cost_threshold_inr": settings.cost_threshold_inr,
         "estimated_rto_savings_min_inr": rto_savings_min,
         "estimated_rto_savings_max_inr": rto_savings_max,
+        "estimated_roi_min_pct": roi_min_pct,
+        "estimated_roi_max_pct": roi_max_pct,
+        "counterfactual_assumption": "Estimated ₹150–₹200 two-way RTO freight avoided per TMS-confirmed rescued shipment (counterfactual; excludes unverified pending reattempts).",
+        "external_llm_benchmarked": external_llm_benchmarked,
+        "active_llm_provider": settings.llm_provider,
+        "active_llm_model": settings.llm_model,
+        "baselines": {
+            "client_rto_baseline_pct": 31.0,
+            "baseline_verified": False,
+            "baseline_note": "Provisional reference — client 31% RTO cohort/denominator not verified against sandbox dataset; 4-week business targets cannot be claimed from sandbox tests.",
+            "target_rto_pct": 24.0,
+            "target_reattempt_success_pct": 70.0,
+            "target_median_resolution_minutes": 120.0,
+            "target_cost_per_rescue_inr": settings.cost_threshold_inr,
+        },
+        "available_brands": available_brands,
         "brand_breakdown": brand_breakdown,
     }
 

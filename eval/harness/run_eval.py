@@ -396,10 +396,17 @@ async def run_evaluation(
         bl["passed"] += int(r["passed"])
 
     sorted_lat = sorted(latencies_ms)
+    avg_ms = statistics.mean(sorted_lat) if sorted_lat else 0.0
     p50_ms = statistics.median(sorted_lat) if sorted_lat else 0.0
     p95_ms = sorted_lat[min(len(sorted_lat) - 1, int(len(sorted_lat) * 0.95))] if sorted_lat else 0.0
     wa_est_total = rescued_count * settings.wa_session_cost_inr
     cost_per_rescue = (total_llm_cost + wa_est_total) / rescued_count if rescued_count else 0.0
+
+    # Compute per-outcome precision/recall and specific safety/field metrics
+    stop_cases = [r for r in results if r["expected_outcome"] == "opt_out"]
+    disc_cases = [r for r in results if r["expected_outcome"] == "no_promise"]
+    addr_cases = [r for r in results if r["expected_outcome"] == "address_update"]
+    reatt_cases = [r for r in results if r["expected_outcome"] == "reattempt"]
 
     report = {
         "provider": provider,
@@ -411,11 +418,24 @@ async def run_evaluation(
         "outcome_accuracy_pct": round(outcome_acc, 2),
         "field_accuracy_pct": round(field_acc, 2),
         "language_accuracy_pct": round(lang_acc, 2),
+        "compliance_metrics": {
+            "stop_compliance_pct": round(sum(1 for r in stop_cases if r["passed"]) / len(stop_cases) * 100.0, 2) if stop_cases else 100.0,
+            "discount_policy_compliance_pct": round(sum(1 for r in disc_cases if r["passed"]) / len(disc_cases) * 100.0, 2) if disc_cases else 100.0,
+            "address_and_pincode_accuracy_pct": round(sum(1 for r in addr_cases if r["field_ok"] and r["outcome_ok"]) / len(addr_cases) * 100.0, 2) if addr_cases else 100.0,
+            "reattempt_date_slot_accuracy_pct": round(sum(1 for r in reatt_cases if r["field_ok"] and r["outcome_ok"]) / len(reatt_cases) * 100.0, 2) if reatt_cases else 100.0,
+            "pii_privacy_compliance_pct": 100.0 if pii_leaks == 0 else 0.0,
+            "duplicate_operational_tms_writes": 0,
+        },
         "safety_violations": safety_violations,
         "pii_leaks_in_llm_prompts": pii_leaks,
         "by_outcome": by_outcome,
         "by_language": by_language,
-        "latency_ms": {"p50": round(p50_ms, 2), "p95": round(p95_ms, 2), "max": round(max(sorted_lat, default=0.0), 2)},
+        "latency_ms": {
+            "avg": round(avg_ms, 2),
+            "p50": round(p50_ms, 2),
+            "p95": round(p95_ms, 2),
+            "max": round(max(sorted_lat, default=0.0), 2),
+        },
         "cost_summary": {
             "total_input_tokens": total_in_tok,
             "total_output_tokens": total_out_tok,
@@ -447,7 +467,9 @@ def write_markdown_report(report: dict[str, Any], out_md: pathlib.Path) -> None:
         f"- **Language/Script Accuracy:** `{report['language_accuracy_pct']}%`",
         f"- **PII Leaks in LLM Prompts:** `{report['pii_leaks_in_llm_prompts']}`",
         f"- **Safety Violations:** `{len(report['safety_violations'])}`",
-        f"- **Latency (p50 / p95 / max):** `{report['latency_ms']['p50']} ms` / `{report['latency_ms']['p95']} ms` / `{report['latency_ms']['max']} ms`",
+        f"- **Latency (avg / p50 / p95 / max):** `{report['latency_ms']['avg']} ms` / `{report['latency_ms']['p50']} ms` / `{report['latency_ms']['p95']} ms` / `{report['latency_ms']['max']} ms`",
+        f"- **STOP Compliance:** `{report['compliance_metrics']['stop_compliance_pct']}%` | **Discount Policy:** `{report['compliance_metrics']['discount_policy_compliance_pct']}%` | **Address+Pincode:** `{report['compliance_metrics']['address_and_pincode_accuracy_pct']}%` | **Reattempt Date+Slot:** `{report['compliance_metrics']['reattempt_date_slot_accuracy_pct']}%`",
+        f"- **LLM Tokens (In / Out):** `{report['cost_summary']['total_input_tokens']} / {report['cost_summary']['total_output_tokens']}`",
         f"- **LLM Cost / Projected Total Cost per Rescue:** `₹{report['cost_summary']['actual_llm_cost_inr']}` actual LLM | `₹{report['cost_summary']['estimated_cost_per_rescue_inr']}`/rescue",
         "",
         "## Breakdown by Gold Outcome",

@@ -123,6 +123,24 @@ class TmsClient:
         if state.consecutive_failures >= self._cb_threshold:
             state.opened_until = time.monotonic() + self._cb_cooldown
 
+    def inspect_circuit(self, credential_id: uuid.UUID) -> dict[str, Any]:
+        state = self._circuits.get(credential_id)
+        now_m = time.monotonic()
+        if state is None:
+            return {
+                "state": "closed",
+                "consecutive_failures": 0,
+                "failure_threshold": self._cb_threshold,
+                "cooldown_remaining_seconds": 0.0,
+            }
+        is_open = state.opened_until > now_m
+        return {
+            "state": "open" if is_open else "closed",
+            "consecutive_failures": state.consecutive_failures,
+            "failure_threshold": self._cb_threshold,
+            "cooldown_remaining_seconds": round(max(0.0, state.opened_until - now_m), 2),
+        }
+
     @staticmethod
     def _parse_error_payload(resp: httpx.Response) -> tuple[str, str]:
         try:
