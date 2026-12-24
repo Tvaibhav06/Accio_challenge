@@ -18,9 +18,13 @@ target_metadata = Base.metadata
 
 
 def _sync_database_url() -> str:
-    url = os.environ.get("DATABASE_URL") or get_settings().database_url
+    url = (os.environ.get("DATABASE_URL") or get_settings().database_url).strip()
     if url.startswith("postgresql+asyncpg://"):
         return url.replace("postgresql+asyncpg://", "postgresql+psycopg://", 1)
+    if url.startswith("postgres://"):
+        return url.replace("postgres://", "postgresql+psycopg://", 1)
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+psycopg://", 1)
     return url
 
 

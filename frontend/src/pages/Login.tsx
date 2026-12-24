@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AlertCircle, Lock, Shield, UserCheck } from "lucide-react";
 import { ThemeToggle } from "../components/navigation/ThemeToggle";
 import type { ThemeMode } from "../hooks/useTheme";
@@ -11,13 +11,31 @@ interface LoginProps {
   onSuccess: (user: AuthUser) => void;
 }
 
-const DEMO_ENABLED_FLAG = import.meta.env.VITE_DEMO_AUTH_ENABLED !== "false";
+const BUILD_DEMO_FLAG = import.meta.env.VITE_DEMO_AUTH_ENABLED !== "false";
 
 export const Login: React.FC<LoginProps> = ({ theme, onToggleTheme, onSuccess }) => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [demoEnabled, setDemoEnabled] = useState<boolean>(BUILD_DEMO_FLAG);
+
+  useEffect(() => {
+    let active = true;
+    authApi
+      .config()
+      .then((cfg) => {
+        if (active && typeof cfg?.demo_auth_enabled === "boolean") {
+          setDemoEnabled(cfg.demo_auth_enabled);
+        }
+      })
+      .catch(() => {
+        // Keep build-time fallback if /api/auth/config is unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,7 +136,7 @@ export const Login: React.FC<LoginProps> = ({ theme, onToggleTheme, onSuccess })
             </button>
           </form>
 
-          {DEMO_ENABLED_FLAG && (
+          {demoEnabled && (
             <div className="mt-6 pt-5 border-t border-slate-200 dark:border-neutral-800">
               <div className="flex items-center justify-between mb-3">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-neutral-400">

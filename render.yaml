@@ -1,0 +1,82 @@
+databases:
+  - name: accio-ndr-db
+    databaseName: accio_ndr
+    user: accio_user
+    plan: free
+
+services:
+  - type: web
+    name: dellivery-ndr-rescue-web
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    dockerCommand: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: accio-ndr-db
+          property: connectionString
+      - key: TMS_BASE_URL
+        value: https://d2fx6o52qv8n2b.cloudfront.net
+      - key: TENANT_HMAC_SECRET
+        generateValue: true
+      - key: KEY_ENCRYPTION_SECRET
+        sync: false # Set base64 32-byte Fernet key in Render secret manager
+      - key: JWT_SECRET
+        generateValue: true
+      - key: LLM_PROVIDER
+        value: local
+      - key: LLM_MODEL
+        value: deterministic-v1
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: DEMO_AUTH_ENABLED
+        value: "false"
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
+      - key: TMS_RPM_CEILING
+        value: "25"
+      - key: SYNC_EVAL_TIMEOUT_SECONDS
+        value: "25"
+      - key: COST_THRESHOLD_INR
+        value: "10.0"
+      - key: CORS_ORIGINS
+        sync: false # Set to https://<your-service>.onrender.com
+
+  - type: worker
+    name: dellivery-ndr-rescue-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Render background workers require a paid plan (e.g., starter); review cost before enabling
+    plan: starter
+    dockerCommand: python -m app.workers.runner
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: accio-ndr-db
+          property: connectionString
+      - key: TMS_BASE_URL
+        value: https://d2fx6o52qv8n2b.cloudfront.net
+      - key: TENANT_HMAC_SECRET
+        fromService:
+          name: dellivery-ndr-rescue-web
+          type: web
+          envVarKey: TENANT_HMAC_SECRET
+      - key: KEY_ENCRYPTION_SECRET
+        sync: false
+      - key: JWT_SECRET
+        fromService:
+          name: dellivery-ndr-rescue-web
+          type: web
+          envVarKey: JWT_SECRET
+      - key: LLM_PROVIDER
+        value: local
+      - key: LLM_MODEL
+        value: deterministic-v1
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
+      - key: TMS_RPM_CEILING
+        value: "25"
+      - key: SYNC_EVAL_TIMEOUT_SECONDS
+        value: "25"

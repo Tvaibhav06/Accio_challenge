@@ -47,6 +47,7 @@ from app.integrations.tms_client import (
     TmsValidationError,
 )
 from app.models.tables import (
+    Brand,
     Conversation,
     CostRecord,
     NdrEvent,
@@ -301,6 +302,9 @@ class ConversationOrchestrator:
     ) -> list[str]:
         """Send at most one reminder if customer has still not replied; schedule escalation."""
         now = dt.datetime.now(dt.timezone.utc)
+        reminder_text: str | None = None
+        conv_tenant_id: uuid.UUID | None = None
+        awb_val: str | None = None
         async with self._lock_for(conversation_id):
             async with self._session_factory() as session:
                 async with session.begin():
@@ -338,9 +342,15 @@ class ConversationOrchestrator:
                     if inbound is not None:
                         return []
 
+                    brand_row = (
+                        await session.execute(select(Brand).where(Brand.id == sh.brand_id))
+                    ).scalar_one_or_none()
+                    brand_name = brand_row.name if brand_row else "Dellivery"
                     lang: LanguageCode = conv.active_language  # type: ignore[assignment]
-                    reminder_text = templates.msg_reminder(lang, "Dellivery")
+                    reminder_text = templates.msg_reminder(lang, brand_name)
                     conv.status = "reminder_sent"
+                    conv_tenant_id = conv.tenant_id
+                    awb_val = sh.awb
 
                     session.add(
                         Message(
@@ -387,10 +397,26 @@ class ConversationOrchestrator:
                             status="pending",
                         )
                     )
-                    return [reminder_text]
+        if reminder_text is not None and conv_tenant_id is not None:
+            if self._events:
+                await self._events.apublish(
+                    conv_tenant_id,
+                    "message.created",
+                    {
+                        "conversation_id": str(conversation_id),
+                        "awb": awb_val,
+                        "sender_type": "ai",
+                        "kind": "reminder",
+                    },
+                )
+            return [reminder_text]
+        return []
 
     async def process_no_reply_escalate(self, *, conversation_id: uuid.UUID) -> bool:
         """Escalate unacknowledged conversation to Operations queue without auto-RTO."""
+        conv_tenant_id: uuid.UUID | None = None
+        awb_val: str | None = None
+        escalated = False
         async with self._lock_for(conversation_id):
             async with self._session_factory() as session:
                 async with session.begin():
@@ -406,11 +432,17 @@ class ConversationOrchestrator:
                     if conv.status != "reminder_sent" or conv.control_mode != "ai_active":
                         return False
 
+                    sh = (
+                        await session.execute(select(Shipment).where(Shipment.id == conv.shipment_id))
+                    ).scalar_one()
                     conv.status = "escalated"
                     conv.control_mode = "human_active"
                     conv.outcome_action = "no_reply"
                     conv.escalation_reason = "no_reply"
                     conv.structured_outcome_enc = self._encryptor.encrypt_json({"action": "no_reply"})
+                    conv_tenant_id = conv.tenant_id
+                    awb_val = sh.awb
+                    escalated = True
                     session.add(
                         TimelineEvent(
                             tenant_id=conv.tenant_id,
@@ -422,7 +454,14 @@ class ConversationOrchestrator:
                             metadata_json={"outcome": "no_reply", "escalated": True},
                         )
                     )
-                    return True
+        if escalated and conv_tenant_id is not None and self._events:
+            await self._events.apublish(
+                conv_tenant_id,
+                "escalation.created",
+                {"conversation_id": str(conversation_id), "awb": awb_val, "reason": "no_reply"},
+            )
+            await self._events.apublish(conv_tenant_id, "metrics.updated", {"awb": awb_val})
+        return escalated
 
     async def handle_customer_message(
         self,

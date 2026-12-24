@@ -37,6 +37,15 @@ class AuthUserResponse(BaseModel):
     demo_auth_enabled: bool
 
 
+@router.get("/config")
+async def auth_config(request: Request) -> dict[str, bool]:
+    settings: Settings = request.app.state.settings
+    return {
+        "demo_auth_enabled": settings.demo_auth_enabled,
+        "enable_eval_hooks": settings.enable_eval_hooks,
+    }
+
+
 @router.post("/login", response_model=AuthUserResponse)
 async def login(
     body: LoginRequest,
@@ -98,7 +107,10 @@ async def login(
     token = create_access_token(auth_user, settings)
     csrf_token = secrets.token_urlsafe(24)
 
-    is_https = request.url.scheme == "https"
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,

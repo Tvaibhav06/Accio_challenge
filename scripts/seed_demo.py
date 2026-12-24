@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -38,7 +40,7 @@ from app.services.tms_outbox import TmsOutboxService  # noqa: E402
 from app.workers.job_queue import JobQueueService  # noqa: E402
 
 
-async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 20) -> None:
+async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
     settings = get_settings()
     factory = get_session_factory()
     tenant_svc = TenantService(factory, settings)
@@ -95,11 +97,21 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 20) -> None:
                     name="dellivery-pilot", api_key=t_resp["api_key"], is_ephemeral=False
                 )
 
-        # Seed 3 RBAC demo accounts
+        # Seed 3 RBAC accounts using env-supplied credentials (fallback defaults ONLY when DEMO_AUTH_ENABLED=true)
+        def _resolve_pwd(env_key: str, demo_default: str) -> str:
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                return val
+            if settings.demo_auth_enabled:
+                return demo_default
+            raise RuntimeError(
+                f"{env_key} must be set explicitly when DEMO_AUTH_ENABLED=false."
+            )
+
         demo_users = [
-            ("ritu.opshead@dellivery.example", "Ritu Malhotra", "ops_head", "DemoOpsHead#2026"),
-            ("fatima.agent@dellivery.example", "Fatima Khan", "ndr_agent", "DemoAgent#2026"),
-            ("karan.admin@dellivery.example", "Karan Patel", "admin", "DemoAdmin#2026"),
+            ("ritu.opshead@dellivery.example", "Ritu Malhotra", "ops_head", _resolve_pwd("SEED_OPS_HEAD_PASSWORD", "DemoOpsHead#2026")),
+            ("fatima.agent@dellivery.example", "Fatima Khan", "ndr_agent", _resolve_pwd("SEED_AGENT_PASSWORD", "DemoAgent#2026")),
+            ("karan.admin@dellivery.example", "Karan Patel", "admin", _resolve_pwd("SEED_ADMIN_PASSWORD", "DemoAdmin#2026")),
         ]
         async with factory() as session:
             async with session.begin():
@@ -117,29 +129,30 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 20) -> None:
                             )
                         )
 
-        # Pull initial NDRs from live TMS sandbox safely within rate limits
-        items = await tms.iter_all_open_ndrs(
-            tenant_id=cred.tenant_id,
-            credential_id=cred.credential_id,
-            api_key=cred.api_key,
-            per_page=50,
-            max_pages=poll_pages,
-            priority="low",
-        )
         started_count = 0
-        for item in items[:max_ndrs]:
-            res = await ingestion.upsert_ndr_record(tenant_id=cred.tenant_id, ndr_item=item)
-            if res.is_new_ndr:
-                await orch.start_conversation_for_ndr(
-                    tenant_id=cred.tenant_id,
-                    shipment_id=res.shipment_id,
-                    ndr_event_id=res.ndr_event_id,
-                    brand_name=res.brand_name,
-                    item_summary=res.item_summary,
-                    channel_source="simulator",
-                    delivery_telemetry_source="simulated",
-                )
-                started_count += 1
+        if poll_pages > 0 and max_ndrs > 0:
+            # Pull initial NDRs from live TMS sandbox safely within rate limits
+            items = await tms.iter_all_open_ndrs(
+                tenant_id=cred.tenant_id,
+                credential_id=cred.credential_id,
+                api_key=cred.api_key,
+                per_page=50,
+                max_pages=poll_pages,
+                priority="low",
+            )
+            for item in items[:max_ndrs]:
+                res = await ingestion.upsert_ndr_record(tenant_id=cred.tenant_id, ndr_item=item)
+                if res.is_new_ndr:
+                    await orch.start_conversation_for_ndr(
+                        tenant_id=cred.tenant_id,
+                        shipment_id=res.shipment_id,
+                        ndr_event_id=res.ndr_event_id,
+                        brand_name=res.brand_name,
+                        item_summary=res.item_summary,
+                        channel_source="simulator",
+                        delivery_telemetry_source="simulated",
+                    )
+                    started_count += 1
 
         print(
             f"Seeded pilot tenant_id={cred.tenant_id}, users=3 (ops_head/ndr_agent/admin), "

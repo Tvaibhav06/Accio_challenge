@@ -125,20 +125,30 @@ async def get_admin_health(
     request: Request,
     user: AuthenticatedUser = Depends(require_roles("admin", "ops_head")),
 ) -> dict[str, Any]:
+    settings: Settings = request.app.state.settings
     session_factory = request.app.state.session_factory
     tms_client: TmsClient = request.app.state.tms_client
     rate_limiter: SharedPostgresRateLimiter = request.app.state.rate_limiter
     tenant_svc: TenantService = request.app.state.tenant_svc
+    now = dt.datetime.now(dt.timezone.utc)
 
     tms_ok = False
+    tms_error: str | None = None
     try:
         res = await tms_client.health()
         tms_ok = bool(res.get("ok"))
-    except Exception:
+    except Exception as exc:
         tms_ok = False
+        tms_error = type(exc).__name__
 
     cred = await tenant_svc.get_active_credential_for_tenant(user.tenant_id)
     rl_snap = await rate_limiter.inspect(cred.credential_id) if cred else None
+    cb_snap = tms_client.inspect_circuit(cred.credential_id) if cred else {
+        "state": "unknown",
+        "consecutive_failures": 0,
+        "failure_threshold": 6,
+        "cooldown_remaining_seconds": 0.0,
+    }
 
     async with session_factory() as session:
         tenant = (await session.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one()
@@ -150,14 +160,73 @@ async def get_admin_health(
                 )
             )
         ).scalar_one()
+        pending_tms_writes = (
+            await session.execute(
+                select(func.count(TmsWriteAttempt.id)).where(
+                    TmsWriteAttempt.tenant_id == user.tenant_id,
+                    TmsWriteAttempt.status.in_(("pending", "attempted", "uncertain", "pending_reconciliation")),
+                )
+            )
+        ).scalar_one()
         pending_jobs = (
             await session.execute(
                 select(func.count(ScheduledJob.id)).where(
                     ScheduledJob.tenant_id == user.tenant_id,
-                    ScheduledJob.status.in_(("pending", "leased")),
+                    ScheduledJob.status == "pending",
                 )
             )
         ).scalar_one()
+        leased_jobs = (
+            await session.execute(
+                select(func.count(ScheduledJob.id)).where(
+                    ScheduledJob.tenant_id == user.tenant_id,
+                    ScheduledJob.status == "leased",
+                )
+            )
+        ).scalar_one()
+        failed_jobs = (
+            await session.execute(
+                select(func.count(ScheduledJob.id)).where(
+                    ScheduledJob.tenant_id == user.tenant_id,
+                    ScheduledJob.status == "failed",
+                )
+            )
+        ).scalar_one()
+
+        worker_hb = (
+            await session.execute(
+                select(ScheduledJob)
+                .where(
+                    ScheduledJob.tenant_id == user.tenant_id,
+                    ScheduledJob.job_type == "worker_heartbeat",
+                    ScheduledJob.status == "worker_state",
+                )
+                .order_by(desc(ScheduledJob.run_at))
+            )
+        ).scalars().first()
+        poll_marker = (
+            await session.execute(
+                select(ScheduledJob)
+                .where(
+                    ScheduledJob.tenant_id == user.tenant_id,
+                    ScheduledJob.job_type == "incremental_poll",
+                    ScheduledJob.status == "worker_state",
+                )
+                .order_by(desc(ScheduledJob.run_at))
+            )
+        ).scalars().first()
+        reconcile_marker = (
+            await session.execute(
+                select(ScheduledJob)
+                .where(
+                    ScheduledJob.tenant_id == user.tenant_id,
+                    ScheduledJob.job_type == "full_reconcile",
+                    ScheduledJob.status == "worker_state",
+                )
+                .order_by(desc(ScheduledJob.run_at))
+            )
+        ).scalars().first()
+
         recent_errors = (
             await session.execute(
                 select(TmsWriteAttempt)
@@ -170,19 +239,46 @@ async def get_admin_health(
             )
         ).scalars().all()
 
+    worker_alive = bool(worker_hb and worker_hb.locked_until and worker_hb.locked_until > now)
+    poll_lag_s = round(max(0.0, (now - poll_marker.run_at).total_seconds()), 1) if poll_marker else None
+    cooldown_active = bool(rl_snap and rl_snap.retry_after_until and rl_snap.retry_after_until > now)
+
+    if settings.llm_provider == "local":
+        llm_status = "local_deterministic"
+        llm_configured = True
+    elif settings.llm_api_key:
+        llm_status = "configured"
+        llm_configured = True
+    else:
+        llm_status = "missing_api_key"
+        llm_configured = False
+
     return {
+        "checked_at": now.isoformat(),
         "database": "connected",
         "tms_reachable": tms_ok,
+        "tms_error": tms_error,
         "tenant_id": str(user.tenant_id),
         "tenant_name": tenant.name,
         "has_active_tms_key": cred is not None,
         "rate_limit": {
-            "ceiling_rpm": rl_snap.ceiling if rl_snap else 25,
+            "ceiling_rpm": rl_snap.ceiling if rl_snap else settings.tms_rpm_ceiling,
             "high_used": rl_snap.high_used if rl_snap else 0,
             "low_used": rl_snap.low_used if rl_snap else 0,
-            "cooldown_active": bool(
-                rl_snap and rl_snap.retry_after_until and rl_snap.retry_after_until > dt.datetime.now(dt.timezone.utc)
-            ),
+            "cooldown_active": cooldown_active,
+            "retry_after_until": rl_snap.retry_after_until.isoformat() if (rl_snap and rl_snap.retry_after_until) else None,
+        },
+        "circuit_breaker": cb_snap,
+        "worker": {
+            "alive": worker_alive,
+            "worker_id": worker_hb.worker_id if worker_hb else None,
+            "last_heartbeat_at": worker_hb.run_at.isoformat() if worker_hb else None,
+        },
+        "poller": {
+            "last_poll_at": poll_marker.run_at.isoformat() if poll_marker else None,
+            "poll_lag_seconds": poll_lag_s,
+            "last_full_reconcile_at": reconcile_marker.run_at.isoformat() if reconcile_marker else None,
+            "interval_seconds": settings.poll_interval_seconds,
         },
         "webhook": {
             "registered": bool(tenant.webhook_url),
@@ -191,7 +287,17 @@ async def get_admin_health(
         },
         "queue": {
             "pending_jobs": int(pending_jobs),
+            "leased_jobs": int(leased_jobs),
+            "failed_jobs": int(failed_jobs),
+            "pending_tms_writes": int(pending_tms_writes),
             "pending_reconciliations": int(pending_reconciliations),
+        },
+        "llm": {
+            "provider": settings.llm_provider,
+            "model": settings.llm_model,
+            "status": llm_status,
+            "configured": llm_configured,
+            "external_benchmarked": bool(settings.llm_provider != "local" and settings.llm_api_key),
         },
         "recent_errors": [
             {
@@ -286,6 +392,7 @@ async def admin_poll_now(
     max_pages: int = 1,
     user: AuthenticatedUser = Depends(require_roles("admin")),
 ) -> dict[str, int]:
+    session_factory = request.app.state.session_factory
     tenant_svc: TenantService = request.app.state.tenant_svc
     ingestion: IngestionService = request.app.state.ingestion
 
@@ -294,13 +401,44 @@ async def admin_poll_now(
         raise HTTPException(status_code=400, detail="No active TMS credential for tenant")
 
     try:
-        return await ingestion.poll_incremental(
+        res = await ingestion.poll_incremental(
             tenant_id=user.tenant_id,
             credential_id=cred.credential_id,
             api_key=cred.api_key,
             max_pages=max(1, min(max_pages, 5)),
             auto_start_conversations=True,
         )
+        now = dt.datetime.now(dt.timezone.utc)
+        async with session_factory() as session:
+            async with session.begin():
+                marker = (
+                    await session.execute(
+                        select(ScheduledJob)
+                        .where(
+                            ScheduledJob.tenant_id == user.tenant_id,
+                            ScheduledJob.job_type == "incremental_poll",
+                            ScheduledJob.status == "worker_state",
+                        )
+                        .with_for_update()
+                    )
+                ).scalars().first()
+                if marker is None:
+                    session.add(
+                        ScheduledJob(
+                            tenant_id=user.tenant_id,
+                            job_type="incremental_poll",
+                            run_at=now,
+                            status="worker_state",
+                            worker_id=f"admin:{user.id}",
+                            locked_until=now + dt.timedelta(minutes=5),
+                            attempts=1,
+                        )
+                    )
+                else:
+                    marker.run_at = now
+                    marker.worker_id = f"admin:{user.id}"
+                    marker.attempts += 1
+        return res
     except TmsError as exc:
         raise HTTPException(status_code=503, detail=f"Poll failed: {type(exc).__name__}") from exc
 

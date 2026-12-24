@@ -101,7 +101,8 @@ Enabled **only** when `ENABLE_EVAL_HOOKS=true` (returns `404` when disabled). No
 All routes below require signed session/JWT auth (`Authorization: Bearer` or `HttpOnly` cookie with CSRF token) and enforce backend RBAC + `tenant_id` scoping.
 
 ### 4.1 Authentication (`/api/auth`)
-* `POST /api/auth/login` — Email/password (or demo role login when `DEMO_AUTH_ENABLED=true`). Returns user profile (`id`, `role`, `tenant_id`).
+* `GET /api/auth/config` — Public runtime flags (`{"demo_auth_enabled": bool, "enable_eval_hooks": bool}`) so the Login UI hides/shows the demo switcher strictly matching backend config.
+* `POST /api/auth/login` — Email/password (or demo role login when `DEMO_AUTH_ENABLED=true`). Sets `HttpOnly` JWT session cookie (`SameSite=Lax`, `Secure` when HTTPS / `X-Forwarded-Proto: https`) + CSRF cookie and returns user profile (`id`, `role`, `tenant_id`).
 * `POST /api/auth/logout` — Revokes session.
 * `GET /api/auth/me` — Returns current authenticated user & role.
 
@@ -120,12 +121,12 @@ All routes below require signed session/JWT auth (`Authorization: Bearer` or `Ht
 * `POST /api/ops/conversations/{id}/messages` (`ndr_agent`, `ops_head`) — Sends operator reply; returns `403/409` if `opted_out`.
 * `POST /api/ops/conversations/{id}/escalate` (`ndr_agent`, `ops_head`) — Marks/updates escalation reason and priority.
 * `POST /api/ops/shipments/{awb}/actions/{reattempt|address|payment-mode|rto|opt-out}` (`ndr_agent`, `ops_head`) — Policy-guarded manual TMS write endpoints using the shared Policy Engine + atomic write claim + durable outbox (`409 Conflict` if another active write claim is in flight; 6-digit format validated locally before `GET /v1/pincodes/{pincode}`).
-* `GET /api/ops/metrics` (`ops_head`, `admin`, summary for `ndr_agent`) — Event-level & shipment-level metrics, unit economics, cost breakdown, and per-brand stats.
-* `GET /api/sse/ops` (`ndr_agent`, `ops_head`, `admin`) — SSE stream of live queue/chat/metric events.
+* `GET /api/ops/metrics` (`ops_head`, `admin`, `ndr_agent`) — Supports `?brand=&date_from=&date_to=`. Strictly separates event-level denominators (`total_ndrs`, `contacted_ndrs`, `sla_30m_pct`) from shipment-level denominators (`unique_shipments`, `contacted_shipments`, `rescued_shipments`, `rescue_rate_pct`, `rto_shipments`, `rto_rate_pct`), splits `simulated_outbound_messages` from `verified_provider_outbound_messages`, reports both `median_resolution_minutes` (`resolved_at - attempted_at`) and `median_handling_minutes` (`resolved_at - first_contacted_at`), reports detailed LLM token/cost + projected WA spend + ROI + counterfactual assumption, marks `31%` RTO baseline as `baseline_verified: false` (provisional), and returns per-brand metrics across all 10 brands.
+* `GET /api/sse/ops` (`ndr_agent`, `ops_head`, `admin`) — SSE stream of live queue/chat/metric events bridged across Web and Worker processes via PostgreSQL `LISTEN/NOTIFY` (`ops_events`).
 
 ### 4.4 Brand Configuration & Admin (`/api/brand-configs`, `/api/admin`)
-* `GET /api/brand-configs` / `PUT /api/brand-configs/{brand_id}` (`ops_head`, `admin`) — P2 guardrailed config (`tone`, `allowed_actions`, `default_language`).
-* `GET /api/admin/health` (`admin`, `ops_head`) — TMS connectivity, shared Web/Worker rate-limit headroom, poller/webhook/reconciliation/worker status, pending reconciliations, recent sanitized errors.
+* `GET /api/brand-configs` / `PUT /api/brand-configs/{brand_id}` (`ops_head`, `admin`) — Backend endpoints implemented for P2 guardrailed config (`tone`, `allowed_actions`, `default_language`); frontend Brand Settings editor deferred/pending Day 5 if prioritized.
+* `GET /api/admin/health` (`admin`, `ops_head`) — Reports checked timestamp, PostgreSQL connectivity, live TMS `/health` reachability + sanitized error, shared Web/Worker rate-limit usage + `retry_after_until` cooldown, `TmsClient` circuit breaker state, `worker` heartbeat (`worker_id`, `alive`), `poller` lag + last full reconciliation, webhook status, `queue` (`pending_jobs`, `leased_jobs`, `failed_jobs`, `pending_tms_writes`, `pending_reconciliations`), `llm` provider health (`local_deterministic` / `configured` / `missing_api_key`), and recent sanitized write errors.
 * `POST /api/admin/tenants` (`admin`) — Create tenant via TMS `POST /v1/sandbox/tenants` or rotate encrypted API key for an existing `tenant_id`.
 * `POST /api/admin/register-webhook` (`admin`) — Registers `https://<public-domain>/api/webhooks/tms` with the TMS via `POST /v1/webhooks {"url": "..."}` using the resilient TMS client and persists webhook registration status/timestamp for `/api/admin/health`. Returns `{"registered": true, "webhook_url": "...", "registered_at": "..."}` (or sanitized `502/503` on TMS failure).
 * `POST /api/admin/poll-now` (`admin`) — Trigger manual incremental/full reconciliation sweep.

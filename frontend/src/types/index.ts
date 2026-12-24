@@ -138,36 +138,70 @@ export interface OpsMetrics {
   total_ndrs: number;
   unique_shipments: number;
   contacted: number;
+  contacted_ndrs?: number;
+  contacted_shipments?: number;
+  contacted_shipments_pct?: number;
+  simulated_outbound_messages?: number;
+  verified_provider_outbound_messages?: number;
+  sla_30m_count?: number;
   sla_30m_pct: number;
   resolved: number;
+  resolved_shipments?: number;
   rescued_shipments: number;
   rescue_rate_pct: number;
   rto_shipments: number;
   rto_rate_pct: number;
+  opted_out_shipments?: number;
   reattempts_scheduled: number;
   reattempts_awaiting_outcome: number;
   reattempts_delivered: number;
   reattempts_failed: number;
   reattempt_success_pct: number | null;
   median_resolution_minutes: number | null;
+  median_handling_minutes?: number | null;
   human_takeover_count: number;
   pending_cases: number;
+  llm_input_tokens?: number;
+  llm_output_tokens?: number;
   actual_llm_cost_inr: number;
+  actual_simulator_messaging_cost_inr?: number;
   projected_wa_cost_inr: number;
   infra_cost_inr: number;
+  other_ops_cost_inr?: number;
+  total_actual_cost_inr?: number;
   total_cost_inr: number;
   cost_per_rescued_shipment_inr: number | null;
   cost_threshold_inr: number;
   estimated_rto_savings_min_inr: number;
   estimated_rto_savings_max_inr: number;
+  estimated_roi_min_pct?: number | null;
+  estimated_roi_max_pct?: number | null;
+  counterfactual_assumption?: string;
+  external_llm_benchmarked?: boolean;
+  active_llm_provider?: string;
+  active_llm_model?: string;
+  baselines?: {
+    client_rto_baseline_pct: number;
+    baseline_verified: boolean;
+    baseline_note: string;
+    target_rto_pct: number;
+    target_reattempt_success_pct: number;
+    target_median_resolution_minutes: number;
+    target_cost_per_rescue_inr: number;
+  };
+  available_brands?: string[];
   brand_breakdown: Array<{
     brand: string;
     total_ndrs: number;
     unique_shipments: number;
+    contacted_shipments?: number;
     rescued_shipments: number;
     rto_shipments: number;
     rescue_rate_pct: number;
+    rto_rate_pct?: number;
     sla_30m_pct: number;
+    cost_per_rescued_shipment_inr?: number | null;
+    median_resolution_minutes?: number | null;
   }>;
 }
 
@@ -207,8 +241,10 @@ export interface SimulatorConversationResponse {
 }
 
 export interface AdminHealthResponse {
+  checked_at?: string;
   database: string;
   tms_reachable: boolean;
+  tms_error?: string | null;
   tenant_id: string;
   tenant_name: string;
   has_active_tms_key: boolean;
@@ -217,6 +253,24 @@ export interface AdminHealthResponse {
     high_used: number;
     low_used: number;
     cooldown_active: boolean;
+    retry_after_until?: string | null;
+  };
+  circuit_breaker?: {
+    state: string;
+    consecutive_failures: number;
+    failure_threshold: number;
+    cooldown_remaining_seconds: number;
+  };
+  worker?: {
+    alive: boolean;
+    worker_id: string | null;
+    last_heartbeat_at: string | null;
+  };
+  poller?: {
+    last_poll_at: string | null;
+    poll_lag_seconds: number | null;
+    last_full_reconcile_at: string | null;
+    interval_seconds: number;
   };
   webhook: {
     registered: boolean;
@@ -225,7 +279,17 @@ export interface AdminHealthResponse {
   };
   queue: {
     pending_jobs: number;
+    leased_jobs?: number;
+    failed_jobs?: number;
+    pending_tms_writes?: number;
     pending_reconciliations: number;
+  };
+  llm?: {
+    provider: string;
+    model: string;
+    status: string;
+    configured: boolean;
+    external_benchmarked: boolean;
   };
   recent_errors: Array<{
     id: string;

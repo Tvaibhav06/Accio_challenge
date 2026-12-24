@@ -17,8 +17,20 @@ class Base(DeclarativeBase):
     """Declarative base for all 14 normalized PostgreSQL tables."""
 
 
+def normalize_async_database_url(raw_url: str) -> str:
+    """Normalize managed PaaS postgres:// or postgresql:// URLs for SQLAlchemy asyncpg."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+    if "sslmode=require" in url:
+        url = url.replace("sslmode=require", "ssl=require")
+    return url
+
+
 def build_engine(database_url: str | None = None) -> AsyncEngine:
-    url = database_url or get_settings().database_url
+    url = normalize_async_database_url(database_url or get_settings().database_url)
     return create_async_engine(
         url,
         echo=False,

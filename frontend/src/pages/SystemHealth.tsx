@@ -63,10 +63,20 @@ export const SystemHealth: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-white">System Health & Audit</h2>
           <p className="text-xs text-slate-500 dark:text-neutral-400">
-            TMS connectivity, cross-process PostgreSQL rate limit, webhooks, and reconciliation queue.
+            Live TMS connectivity, circuit breaker, shared PostgreSQL rate limit, poller lag, worker heartbeat, and queue telemetry.
+            {health?.checked_at && ` Checked ${new Date(health.checked_at).toLocaleTimeString()}`}
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-neutral-700 bg-white dark:bg-[#0a0a0a] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-white hover:bg-slate-50 dark:hover:bg-neutral-900"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
           <a
             href="/api/admin/audit-export?format=csv"
             className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-neutral-700 bg-white dark:bg-[#0a0a0a] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-white hover:bg-slate-50 dark:hover:bg-neutral-900"
@@ -107,31 +117,83 @@ export const SystemHealth: React.FC<{ user: AuthUser }> = ({ user }) => {
               <div className="mt-1 text-sm font-semibold text-emerald-700 dark:text-emerald-400">{health.database}</div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400 truncate">Tenant: {health.tenant_name}</div>
             </div>
+
             <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
-              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">TMS Sandbox</div>
+              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">TMS & Circuit Breaker</div>
               <div className={`mt-1 text-sm font-semibold ${health.tms_reachable ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400"}`}>
-                {health.tms_reachable ? "Reachable" : "Unreachable"}
+                {health.tms_reachable ? "Reachable" : `Unreachable (${health.tms_error || "error"})`}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400">
-                Credential: {health.has_active_tms_key ? "Active (encrypted)" : "Missing"}
+                Circuit: {health.circuit_breaker?.state ?? "closed"} ({health.circuit_breaker?.consecutive_failures ?? 0} errs) · Key: {health.has_active_tms_key ? "Active" : "Missing"}
               </div>
             </div>
+
             <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
               <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">Shared Rate Limit</div>
               <div className="mt-1 text-sm font-semibold font-mono text-slate-900 dark:text-white">
                 {health.rate_limit.high_used + health.rate_limit.low_used} / {health.rate_limit.ceiling_rpm} RPM
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400">
-                High: {health.rate_limit.high_used} · Low: {health.rate_limit.low_used}
+                High: {health.rate_limit.high_used} · Low: {health.rate_limit.low_used} · {health.rate_limit.cooldown_active ? "429 Cooldown Active" : "Ready"}
               </div>
             </div>
+
             <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
-              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">Outbox & Queue</div>
+              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">Worker & Poller</div>
+              <div className={`mt-1 text-sm font-semibold ${health.worker?.alive ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}>
+                {health.worker?.alive ? "Worker Active" : "Worker Not Detected"}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400">
+                {health.poller?.last_poll_at
+                  ? `Poll lag: ${health.poller.poll_lag_seconds ?? 0}s`
+                  : "No poll recorded yet"}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
+              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">Outbox & Reconciliation</div>
               <div className="mt-1 text-sm font-semibold font-mono text-slate-900 dark:text-white">
                 {health.queue.pending_reconciliations} reconciling
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400">
-                {health.queue.pending_jobs} scheduled jobs pending
+                {health.queue.pending_tms_writes ?? 0} active writes · Full sweep:{" "}
+                {health.poller?.last_full_reconcile_at ? new Date(health.poller.last_full_reconcile_at).toLocaleTimeString() : "Pending"}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
+              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">Job Queue</div>
+              <div className="mt-1 text-sm font-semibold font-mono text-slate-900 dark:text-white">
+                {health.queue.pending_jobs} pending · {health.queue.leased_jobs ?? 0} leased
+              </div>
+              <div className={`mt-0.5 text-[11px] ${(health.queue.failed_jobs ?? 0) > 0 ? "text-rose-700 dark:text-rose-400" : "text-slate-500 dark:text-neutral-400"}`}>
+                {health.queue.failed_jobs ?? 0} failed jobs
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
+              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">Webhook Status</div>
+              <div className={`mt-1 text-sm font-semibold ${health.webhook.registered ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}>
+                {health.webhook.registered ? "Registered" : "Not Registered"}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400 truncate">
+                {health.webhook.url || "Poller active fallback"}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0a0a0a] border border-slate-200 dark:border-neutral-800 rounded-md p-3.5">
+              <div className="text-[11px] text-slate-500 dark:text-neutral-400 uppercase">LLM Provider</div>
+              <div className={`mt-1 text-sm font-semibold ${
+                health.llm?.status === "missing_api_key"
+                  ? "text-rose-700 dark:text-rose-400"
+                  : health.llm?.status === "configured"
+                  ? "text-emerald-700 dark:text-emerald-400"
+                  : "text-amber-700 dark:text-amber-300"
+              }`}>
+                {health.llm?.provider || "local"} ({health.llm?.status || "local_deterministic"})
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-neutral-400 truncate">
+                Model: {health.llm?.model || "deterministic-v1"}
               </div>
             </div>
           </div>

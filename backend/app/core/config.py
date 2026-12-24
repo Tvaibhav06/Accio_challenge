@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     active_retention_days: int = Field(default=30)
     archive_retention_days: int = Field(default=90)
     wa_session_cost_inr: float = Field(default=0.15)
+    other_ops_cost_per_rescue_inr: float = Field(default=0.0)
     cost_threshold_inr: float = Field(default=10.0)
     cors_origins: str = Field(default="http://localhost:5173,http://localhost:8000")
 
