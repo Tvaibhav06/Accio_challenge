@@ -12,6 +12,20 @@
 
 ---
 
+## 1B. Managed PaaS Hosting Comparison & Cost Assessment (Verified Pricing)
+
+| Provider | Web Service | Separate Worker | Managed PostgreSQL | Timeout & SSE Notes | Free-Tier Limitations | Est. Monthly Cost (Always-On Web+Worker+DB) |
+|---|---|---|---|---|---|---|
+| **Render** | Free ($0: 512 MB, sleeps after 15m idle) / Starter **$7/mo** (512 MB always-on) | Starter **$7/mo** (no free tier for workers) | Free **$0** (expires in **30 days**, 1 GB, no backups) / Basic **$6/mo** + `$0.30/GB` | HTTP timeout up to **100 min**; SSE supported (no buffering + heartbeats) | Free web sleeps after 15m (~50s cold start); Free DB hard-deletes after 30d; no free workers | **~$20/mo** (`$7 + $7 + $6+`), *recommended for reliable separate worker* |
+| **Railway (Hobby)** | Metered (`~$10/GB-mo` RAM, `~$20/vCPU-mo`); no sleep | Independent always-on service in same project | Persistent volume Postgres (`$0.15/GB-mo` storage + active RAM/CPU) | **15 min** max SSE duration; drops after **5 min** silent idle (UI auto-reconnects) | **$5/mo minimum** + credit card required (includes `$5` usage credit; overage billed) | **~$5–$18/mo** depending on allocated RAM across 3 services |
+| **Fly.io** | `shared-cpu-1x` 256 MB ~**$2.19/30d** | Second Machine ~**$2.19/30d** | Developer MPG **$4/mo** (HA primary+standby, 20 conns, **pauses after 15m idle**) | Supports long-lived HTTP/SSE; no 15m idle sleep on paid/card machines | `$5/mo` Free credit requires card; exceeding `$5` switches to Developer plan & bills from $0 | **~$8.38+/mo** (plus Developer overage above `$5` credit) |
+| **Koyeb** | 1 free instance (`0.1 vCPU`, 512 MB, sleeps after 1h idle) | Counts against 1 free instance limit | Free PG capped at **5 active compute hrs/mo**, sleeps after 5m idle | ~60s standard reverse proxy timeout | 5 hrs/mo DB compute makes 60s background polling unviable on free tier | Paid upgrade required (`Pro`/compute plans) |
+| **DigitalOcean App Platform** | `apps-s-1vcpu-0.5gb` (512 MB): **$5/mo** | `apps-s-1vcpu-0.5gb` (512 MB): **$5/mo** | Dev DB add-on **$7/mo** (512 MB); Standalone Managed PG **$15/mo** | Standard App Platform HTTP proxy; 50 GiB transfer included (`$0.02/GiB` overage) | No free tier for containers + managed PostgreSQL | **$17/mo** (dev DB) – **$25/mo** (managed PG) |
+
+> **Cost-Reduction Option (Combined Web + Worker vs. Separate Worker):** If a separate worker tier (`+$5–$7/mo`) exceeds budget, an always-on single container (`Render Starter $7/mo` or `Railway Hobby $5/mo` base) could supervise both `uvicorn` and `app.workers.runner` because coordination already uses PostgreSQL row locks (`FOR UPDATE SKIP LOCKED`) and `SELECT clock_timestamp()`. **Never** rely on an auto-sleeping free web service for background polling or `no_reply` escalation timers, as 15-minute idle spin-down stops scheduled jobs and misses 30-minute SLA windows. **No paid resources or subscriptions have been created without explicit approval.**
+
+---
+
 ## 2. Environment Variables & Secrets
 
 All secrets are injected via the hosting platform's secret manager (or local `.env` excluded by `.gitignore`). **Never commit real keys to GitHub.**
@@ -46,7 +60,7 @@ All secrets are injected via the hosting platform's secret manager (or local `.e
 | `COST_THRESHOLD_INR` | No | `10.0` | Finance alert threshold per rescued shipment. |
 | `CORS_ORIGINS` | Yes | `https://<public-domain>` | Strict CORS allowlist. |
 
-> **Current Implementation Note (Pre-Day 5):** Standalone `python -m app.workers.runner` is implemented and verified locally against PostgreSQL 18 (port `5433`); `docker-compose.yml`, final submission `README.md`, and live PaaS public deployment are scheduled for Day 5.
+> **CI & Verification Status:** Automated GitHub Actions verification ([.github/workflows/ci.yml](file:///d:/codes/accio/.github/workflows/ci.yml)) builds the Docker image, validates `docker compose config --quiet`, runs mocked-TMS backend tests + 300-conversation evaluation against PostgreSQL 16, and runs Vitest + Vite frontend builds on every push to `main`. Public PaaS provisioning awaits hosting/billing authorization.
 
 ---
 

@@ -57,7 +57,8 @@ An operational, multilingual AI + human-in-the-loop Non-Delivery Report (NDR) re
 ## 4. Deployment & Access Status
 
 - **Public GitHub Repository:** [https://github.com/Tvaibhav06/Accio_challenge](https://github.com/Tvaibhav06/Accio_challenge)
-- **Public HTTPS Deployment URL:** *Pending cloud PaaS account setup & billing authorization* — see [Deployment Guide](file:///d:/codes/accio/docs/deployment.md) and [render.yaml](file:///d:/codes/accio/render.yaml). Locally verified end-to-end on `http://127.0.0.1:8000/`.
+- **GitHub Actions CI & Docker Verification:** [.github/workflows/ci.yml](file:///d:/codes/accio/.github/workflows/ci.yml) (builds multi-stage `Dockerfile`, validates `docker compose config --quiet`, runs mocked-TMS pytest + 300-conversation eval against PostgreSQL 16, and runs frontend Vitest + Vite production build)
+- **Public HTTPS Deployment URL:** *Pending cloud PaaS account setup & billing authorization* — see the provider cost comparison and runbook in [Deployment Guide](file:///d:/codes/accio/docs/deployment.md) and [render.yaml](file:///d:/codes/accio/render.yaml). Locally verified end-to-end on `http://127.0.0.1:8000/`.
 - **Health Check Endpoint:** `GET /health` → `{"ok": true, "database": "connected", "enable_eval_hooks": true}`
 
 ---
