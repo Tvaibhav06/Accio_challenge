@@ -806,7 +806,20 @@ async def test_embedded_worker_in_web_lifespan_render_free(
     render_cfg = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "plan: free" in render_cfg
     assert "plan: starter" not in render_cfg
+    assert "dockerCommand:" not in render_cfg
     assert "ENABLE_EMBEDDED_WORKER" in render_cfg
+
+    start_script_bytes = (REPO_ROOT / "backend" / "start-web.sh").read_bytes()
+    assert b"\r" not in start_script_bytes
+    start_script = start_script_bytes.decode("utf-8")
+    assert start_script.startswith("#!/bin/sh\n")
+    assert "cd /app/backend" in start_script
+    assert "alembic upgrade head" in start_script
+    assert 'exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-10000}"' in start_script
+
+    dockerfile_txt = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert 'CMD ["/app/backend/start-web.sh"]' in dockerfile_txt
+    assert "chmod 0755 /app/backend/start-web.sh" in dockerfile_txt
 
     mock_tms = MockEvalTms()
     mock_tms.seed_case(

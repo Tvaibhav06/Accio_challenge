@@ -24,7 +24,9 @@ COPY eval /app/eval
 COPY sample_conversations.jsonl ndr_events.jsonl /app/
 COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 
-WORKDIR /app/backend
-EXPOSE 8000
+RUN sed -i 's/\r$//' /app/backend/start-web.sh && chmod 0755 /app/backend/start-web.sh
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+WORKDIR /app/backend
+EXPOSE 10000
+
+CMD ["/app/backend/start-web.sh"]

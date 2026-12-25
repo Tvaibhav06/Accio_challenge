@@ -115,6 +115,7 @@ jobs:
           tags: dellivery-ndr-rescue:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Verify web, worker, and SPA artifacts inside built image
+      - name: Verify web, worker, startup script, and SPA artifacts inside built image
         run: |
-          docker run --rm --entrypoint sh dellivery-ndr-rescue:ci -c "test -f /app/frontend/dist/index.html && python -c 'from app.main import create_app; from app.workers.runner import WorkerRunner; print(\"DOCKER_IMAGE_OK\")'"
+          docker run --rm --entrypoint sh dellivery-ndr-rescue:ci -c "test -x /app/backend/start-web.sh && sh -n /app/backend/start-web.sh && ! grep -q \"\$(printf '\r')\" /app/backend/start-web.sh && test -f /app/frontend/dist/index.html && python -c 'from app.main import create_app; from app.workers.runner import WorkerRunner; print(\"DOCKER_IMAGE_OK\")'"
+
