@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.orchestrator import ConversationOrchestrator
@@ -37,6 +38,24 @@ class IngestedNdrResult:
     is_new_ndr: bool
 
 
+async def get_or_create_brand(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    brand_name: str,
+) -> Brand:
+    """Atomically insert or reuse a brand per `(tenant_id, name)` via `ON CONFLICT DO NOTHING`."""
+    await session.execute(
+        pg_insert(Brand)
+        .values(id=uuid.uuid4(), tenant_id=tenant_id, name=brand_name)
+        .on_conflict_do_nothing(constraint="uq_brands_tenant_name")
+    )
+    return (
+        await session.execute(
+            select(Brand).where(Brand.tenant_id == tenant_id, Brand.name == brand_name)
+        )
+    ).scalar_one()
+
+
 class IngestionService:
     """Handles idempotent NDR ingestion, webhook wake-up verification, and incremental polling."""
 
@@ -62,6 +81,7 @@ class IngestionService:
         tenant_id: uuid.UUID,
         ndr_item: dict[str, Any],
         shipment_json: dict[str, Any] | None = None,
+        publish_events: bool = True,
     ) -> IngestedNdrResult:
         awb = str(ndr_item["awb"])
         ndr_id = str(ndr_item.get("ndr_id") or f"NDR-{awb}")
@@ -78,25 +98,12 @@ class IngestionService:
         is_new_ndr = False
         async with self._session_factory() as session:
             async with session.begin():
-                brand = (
-                    await session.execute(
-                        select(Brand).where(Brand.tenant_id == tenant_id, Brand.name == brand_name)
-                    )
-                ).scalar_one_or_none()
-                if brand is None:
-                    brand = Brand(tenant_id=tenant_id, name=brand_name)
-                    session.add(brand)
-                    await session.flush()
+                brand = await get_or_create_brand(session, tenant_id, brand_name)
 
-                shipment = (
-                    await session.execute(
-                        select(Shipment)
-                        .where(Shipment.tenant_id == tenant_id, Shipment.awb == awb)
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
-                if shipment is None:
-                    shipment = Shipment(
+                await session.execute(
+                    pg_insert(Shipment)
+                    .values(
+                        id=uuid.uuid4(),
                         tenant_id=tenant_id,
                         brand_id=brand.id,
                         awb=awb,
@@ -114,24 +121,26 @@ class IngestionService:
                         opted_out=bool(sh_data.get("opted_out", False)),
                         last_tms_sync_at=dt.datetime.now(dt.timezone.utc),
                     )
-                    session.add(shipment)
-                    await session.flush()
-                else:
-                    if sh_data:
-                        shipment.tms_status = str(sh_data.get("status") or shipment.tms_status)
-                        shipment.payment_mode = str(sh_data.get("payment_mode") or shipment.payment_mode)
-                        if sh_data.get("opted_out"):
-                            shipment.opted_out = True
-                        shipment.last_tms_sync_at = dt.datetime.now(dt.timezone.utc)
-
-                ndr_row = (
+                    .on_conflict_do_nothing(constraint="uq_shipments_tenant_awb")
+                )
+                shipment = (
                     await session.execute(
-                        select(NdrEvent).where(NdrEvent.tenant_id == tenant_id, NdrEvent.ndr_id == ndr_id)
+                        select(Shipment)
+                        .where(Shipment.tenant_id == tenant_id, Shipment.awb == awb)
+                        .with_for_update()
                     )
-                ).scalar_one_or_none()
-                if ndr_row is None:
-                    is_new_ndr = True
-                    ndr_row = NdrEvent(
+                ).scalar_one()
+                if sh_data:
+                    shipment.tms_status = str(sh_data.get("status") or shipment.tms_status)
+                    shipment.payment_mode = str(sh_data.get("payment_mode") or shipment.payment_mode)
+                    if sh_data.get("opted_out"):
+                        shipment.opted_out = True
+                    shipment.last_tms_sync_at = dt.datetime.now(dt.timezone.utc)
+
+                ins_ndr = await session.execute(
+                    pg_insert(NdrEvent)
+                    .values(
+                        id=uuid.uuid4(),
                         tenant_id=tenant_id,
                         shipment_id=shipment.id,
                         ndr_id=ndr_id,
@@ -142,9 +151,16 @@ class IngestionService:
                         tms_status=str(ndr_item.get("status") or "open"),
                         sla_deadline_at=attempted_at + dt.timedelta(minutes=30),
                     )
-                    session.add(ndr_row)
-                    await session.flush()
-                else:
+                    .on_conflict_do_nothing(constraint="uq_ndr_events_tenant_ndr_id")
+                    .returning(NdrEvent.id)
+                )
+                is_new_ndr = ins_ndr.scalar_one_or_none() is not None
+                ndr_row = (
+                    await session.execute(
+                        select(NdrEvent).where(NdrEvent.tenant_id == tenant_id, NdrEvent.ndr_id == ndr_id)
+                    )
+                ).scalar_one()
+                if not is_new_ndr:
                     ndr_row.tms_status = str(ndr_item.get("status") or ndr_row.tms_status)
 
                 res = IngestedNdrResult(
@@ -157,7 +173,7 @@ class IngestionService:
                     is_new_ndr=is_new_ndr,
                 )
 
-        if self._events and is_new_ndr:
+        if publish_events and self._events and is_new_ndr:
             await self._events.apublish(
                 tenant_id,
                 "ndr.ingested",

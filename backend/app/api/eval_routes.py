@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -12,8 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.orchestrator import ConversationOrchestrator, SyncWritePendingError
 from app.core.config import Settings
-from app.core.crypto import FieldEncryptor, hmac_sha256
-from app.core.pii import mask_phone
 from app.integrations.rate_limiter import RateLimitBudgetExceededError
 from app.integrations.tms_client import (
     TmsClient,
@@ -21,7 +18,8 @@ from app.integrations.tms_client import (
     TmsRateLimitError,
     TmsValidationError,
 )
-from app.models.tables import Brand, Conversation, NdrEvent, Shipment
+from app.models.tables import Conversation
+from app.services.ingestion import IngestionService
 from app.services.tenants import TenantService
 
 router = APIRouter(prefix="/api/eval", tags=["evaluation"])
@@ -49,14 +47,6 @@ class SendEvalMessageResponse(BaseModel):
     messages: list[EvalMessageItem]
 
 
-def _parse_iso_dt(val: str | None) -> dt.datetime:
-    if not val:
-        return dt.datetime.now(dt.timezone.utc)
-    if val.endswith("Z"):
-        val = val[:-1] + "+00:00"
-    return dt.datetime.fromisoformat(val)
-
-
 def _require_eval_enabled(settings: Settings) -> None:
     if not settings.enable_eval_hooks:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -70,11 +60,10 @@ async def start_eval_conversation(
     settings: Settings = request.app.state.settings
     _require_eval_enabled(settings)
 
-    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     tms_client: TmsClient = request.app.state.tms_client
     tenant_svc: TenantService = request.app.state.tenant_svc
+    ingestion: IngestionService = request.app.state.ingestion
     orchestrator: ConversationOrchestrator = request.app.state.orchestrator
-    encryptor = FieldEncryptor(settings.key_encryption_secret)
 
     # Bind or create isolated ephemeral tenant without logging tms_api_key
     cred = await tenant_svc.resolve_by_api_key(body.tms_api_key)
@@ -119,82 +108,19 @@ async def start_eval_conversation(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No NDR found for AWB")
     ndr_item = ndr_items[0]
 
-    customer_obj = ndr_item.get("customer") or {}
-    address_obj = ndr_item.get("address") or sh_json.get("address") or {}
-    items_list = ndr_item.get("items") or []
-    item_summary = ", ".join(str(i.get("name", "Item")) for i in items_list[:2]) or "Order Item"
-    raw_phone = str(customer_obj.get("phone") or "")
-    phone_hash = (
-        hmac_sha256(raw_phone, settings.tenant_hmac_secret) if raw_phone else None
+    ing = await ingestion.upsert_ndr_record(
+        tenant_id=cred.tenant_id,
+        ndr_item=ndr_item,
+        shipment_json=sh_json,
+        publish_events=False,
     )
-    attempted_at = _parse_iso_dt(ndr_item.get("attempted_at"))
-
-    async with session_factory() as session:
-        async with session.begin():
-            brand_name = str(ndr_item.get("brand") or sh_json.get("brand") or "Dellivery")
-            brand = (
-                await session.execute(
-                    select(Brand).where(Brand.tenant_id == cred.tenant_id, Brand.name == brand_name)
-                )
-            ).scalar_one_or_none()
-            if brand is None:
-                brand = Brand(tenant_id=cred.tenant_id, name=brand_name)
-                session.add(brand)
-                await session.flush()
-
-            shipment = (
-                await session.execute(
-                    select(Shipment).where(Shipment.tenant_id == cred.tenant_id, Shipment.awb == body.awb)
-                )
-            ).scalar_one_or_none()
-            if shipment is None:
-                shipment = Shipment(
-                    tenant_id=cred.tenant_id,
-                    brand_id=brand.id,
-                    awb=body.awb,
-                    payment_mode=str(sh_json.get("payment_mode") or ndr_item.get("payment_mode") or "COD"),
-                    cod_amount=Decimal(str(ndr_item.get("cod_amount") or sh_json.get("cod_amount") or 0)),
-                    customer_name=customer_obj.get("name"),
-                    customer_phone_enc=encryptor.encrypt_text(raw_phone) if raw_phone else None,
-                    customer_phone_hash=phone_hash,
-                    customer_phone_masked=mask_phone(raw_phone),
-                    preferred_language=customer_obj.get("preferred_language"),
-                    address_enc=encryptor.encrypt_json(address_obj) if address_obj else None,
-                    city=address_obj.get("city"),
-                    pincode=address_obj.get("pincode"),
-                    tms_status=str(sh_json.get("status") or "NDR"),
-                    opted_out=bool(sh_json.get("opted_out", False)),
-                )
-                session.add(shipment)
-                await session.flush()
-
-            ndr_id = str(ndr_item.get("ndr_id") or f"NDR-{body.awb}")
-            ndr_row = (
-                await session.execute(
-                    select(NdrEvent).where(NdrEvent.tenant_id == cred.tenant_id, NdrEvent.ndr_id == ndr_id)
-                )
-            ).scalar_one_or_none()
-            if ndr_row is None:
-                ndr_row = NdrEvent(
-                    tenant_id=cred.tenant_id,
-                    shipment_id=shipment.id,
-                    ndr_id=ndr_id,
-                    reason_code=str(ndr_item.get("reason_code") or "CUSTOMER_NOT_REACHABLE"),
-                    courier_remark=ndr_item.get("courier_remark"),
-                    attempt_no=int(ndr_item.get("attempt_no") or 1),
-                    attempted_at=attempted_at,
-                    tms_status=str(ndr_item.get("status") or "open"),
-                    sla_deadline_at=attempted_at + dt.timedelta(minutes=30),
-                )
-                session.add(ndr_row)
-                await session.flush()
 
     turn = await orchestrator.start_conversation_for_ndr(
         tenant_id=cred.tenant_id,
-        shipment_id=shipment.id,
-        ndr_event_id=ndr_row.id,
-        brand_name=brand_name,
-        item_summary=item_summary,
+        shipment_id=ing.shipment_id,
+        ndr_event_id=ing.ndr_event_id,
+        brand_name=ing.brand_name,
+        item_summary=ing.item_summary,
         channel_source="eval",
         delivery_telemetry_source="simulated",
     )

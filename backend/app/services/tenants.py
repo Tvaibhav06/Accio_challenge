@@ -35,6 +35,7 @@ class TenantService:
         api_key: str,
         is_ephemeral: bool = False,
         ttl_hours: int | None = None,
+        existing_tenant_id: uuid.UUID | None = None,
     ) -> ResolvedCredential:
         now = dt.datetime.now(dt.timezone.utc)
         expires_at = now + dt.timedelta(hours=ttl_hours) if ttl_hours is not None else None
@@ -56,9 +57,15 @@ class TenantService:
                         is_ephemeral=existing.is_ephemeral,
                     )
 
-                tenant = Tenant(name=name, status="active")
-                session.add(tenant)
-                await session.flush()
+                tenant: Tenant | None = None
+                if existing_tenant_id is not None:
+                    tenant = (
+                        await session.execute(select(Tenant).where(Tenant.id == existing_tenant_id))
+                    ).scalar_one_or_none()
+                if tenant is None:
+                    tenant = Tenant(name=name, status="active")
+                    session.add(tenant)
+                    await session.flush()
 
                 cred = TenantCredential(
                     tenant_id=tenant.id,

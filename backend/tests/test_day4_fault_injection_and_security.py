@@ -24,6 +24,7 @@ from app.core.config import Settings  # noqa: E402
 from app.core.db import normalize_async_database_url  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models.tables import (  # noqa: E402
+    Brand,
     Conversation,
     CostRecord,
     Message,
@@ -992,3 +993,174 @@ async def test_embedded_worker_in_web_lifespan_render_free(
             ev_stop = await client.post(f"/api/eval/conversations/{ev_cid}/messages", json={"text": "STOP"})
             assert ev_stop.status_code == 200
             assert mock_tms.shipments["AWB_EMB_POLL"]["opted_out"] is True
+
+
+# ---------------------------------------------------------------------------
+# PART 12: Idempotent Concurrent Brand/Shipment/NDR Ingestion & Seed Rerun
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_idempotent_concurrent_brand_shipment_ndr_and_seed_rerun(
+    db_engine, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Reproduces and verifies fixes for Render seeding/ingestion failures:
+    - Existing Brand ('Wakefit') + concurrent ingestion of same brand/AWB/NDR never raises
+      UniqueViolationError on uq_brands_tenant_name, uq_shipments_tenant_awb, or uq_ndr_events_tenant_ndr_id.
+    - Rerunning seed_demo after partial failure preserves existing tenant, encrypted TMS key,
+      existing users/passwords, and existing conversations without creating duplicates.
+    """
+    from scripts.seed_demo import seed_demo  # noqa: E402
+
+    mock_tms = MockEvalTms()
+    mock_tms.seed_case(
+        awb="AWB_WAKE_1",
+        ndr_id="NDR_WAKE_1",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        language="en",
+        city="Delhi",
+        brand="Wakefit",
+    )
+    mock_tms.seed_case(
+        awb="AWB_WAKE_2",
+        ndr_id="NDR_WAKE_2",
+        reason_code="ADDRESS_ISSUE",
+        language="hinglish",
+        city="Mumbai",
+        brand="Wakefit",
+    )
+    mock_tms.seed_case(
+        awb="AWB_BOAT_1",
+        ndr_id="NDR_BOAT_1",
+        reason_code="COD_NOT_READY",
+        language="hi",
+        city="Pune",
+        brand="boAt",
+    )
+    mock_tms.seed_case(
+        awb="AWB_PLUM_1",
+        ndr_id="NDR_PLUM_1",
+        reason_code="FUTURE_DELIVERY_REQUESTED",
+        language="en",
+        city="Chennai",
+        brand="Plum",
+    )
+
+    cfg = test_settings.model_copy(
+        update={
+            "tms_api_key": mock_tms.api_key,
+            "demo_auth_enabled": False,
+            "tms_rpm_ceiling": 30,
+        }
+    )
+    app = create_app(settings=cfg, tms_transport=httpx.MockTransport(mock_tms.handler))
+    async with app.router.lifespan_context(app):
+        # 1) Create pilot tenant + pre-existing Brand 'Wakefit' + 1 pre-existing user (simulating partial run)
+        cred = await app.state.tenant_svc.create_tenant_with_key(
+            name="dellivery-pilot", api_key=mock_tms.api_key, is_ephemeral=False
+        )
+        orig_pwd_hash = hash_password("ExistingOpsPwd#999")
+        async with app.state.session_factory() as session:
+            async with session.begin():
+                pre_wakefit = Brand(tenant_id=cred.tenant_id, name="Wakefit")
+                session.add(pre_wakefit)
+                await session.flush()
+                wakefit_id = pre_wakefit.id
+                session.add(
+                    User(
+                        tenant_id=cred.tenant_id,
+                        email="ritu.opshead@dellivery.example",
+                        name="Ritu Malhotra",
+                        role="ops_head",
+                        password_hash=orig_pwd_hash,
+                        is_active=True,
+                    )
+                )
+
+        # 2) Concurrent ingestion of identical + different shipments under existing brand 'Wakefit'
+        concurrent_tasks = [
+            app.state.ingestion.upsert_ndr_record(
+                tenant_id=cred.tenant_id,
+                ndr_item=mock_tms.ndrs["AWB_WAKE_1"],
+                shipment_json=mock_tms.shipments["AWB_WAKE_1"],
+            )
+            for _ in range(4)
+        ] + [
+            app.state.ingestion.upsert_ndr_record(
+                tenant_id=cred.tenant_id,
+                ndr_item=mock_tms.ndrs["AWB_WAKE_2"],
+                shipment_json=mock_tms.shipments["AWB_WAKE_2"],
+            )
+            for _ in range(4)
+        ]
+        results = await asyncio.gather(*concurrent_tasks)
+        # Exactly one upsert per NDR gets is_new_ndr=True; existing Wakefit brand ID is reused
+        wake1_new = [r for r in results if r.ndr_id == "NDR_WAKE_1" and r.is_new_ndr]
+        wake2_new = [r for r in results if r.ndr_id == "NDR_WAKE_2" and r.is_new_ndr]
+        assert len(wake1_new) == 1
+        assert len(wake2_new) == 1
+        assert len({r.shipment_id for r in results if r.awb == "AWB_WAKE_1"}) == 1
+
+        # 3) Concurrent /api/eval/conversations against existing 'Wakefit' also succeeds cleanly
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://idem") as client:
+            ev1, ev2 = await asyncio.gather(
+                client.post("/api/eval/conversations", json={"awb": "AWB_WAKE_1", "tms_api_key": mock_tms.api_key}),
+                client.post("/api/eval/conversations", json={"awb": "AWB_WAKE_1", "tms_api_key": mock_tms.api_key}),
+            )
+            assert ev1.status_code == 200 and ev2.status_code == 200
+            assert ev1.json()["conversation_id"] == ev2.json()["conversation_id"]
+
+        # Note: AWB_WAKE_2 now has an NdrEvent WITHOUT a conversation (simulating interrupted partial seed!)
+        # 4) Run seed_demo twice after partial failure with SEED_* env vars
+        monkeypatch.setenv("SEED_OPS_HEAD_PASSWORD", "NewAttemptIgnored#123")
+        monkeypatch.setenv("SEED_AGENT_PASSWORD", "AgentPwd#123")
+        monkeypatch.setenv("SEED_ADMIN_PASSWORD", "AdminPwd#123")
+
+        seed_run1 = await seed_demo(
+            poll_pages=1,
+            max_ndrs=50,
+            tms_transport=httpx.MockTransport(mock_tms.handler),
+            settings_override=cfg,
+            session_factory_override=app.state.session_factory,
+        )
+        assert seed_run1["tenant_id"] == str(cred.tenant_id)
+        assert seed_run1["credential_id"] == str(cred.credential_id)
+        assert seed_run1["users_created"] == 2  # agent + admin created; existing ops_head untouched
+        # Recovered orphaned AWB_WAKE_2 + started new AWB_BOAT_1 & AWB_PLUM_1 (AWB_WAKE_1 already had conv)
+        assert seed_run1["conversations_started"] == 3
+
+        # Run seed_demo a second time completely cleanly -> zero duplicates, zero changes
+        seed_run2 = await seed_demo(
+            poll_pages=1,
+            max_ndrs=50,
+            tms_transport=httpx.MockTransport(mock_tms.handler),
+            settings_override=cfg,
+            session_factory_override=app.state.session_factory,
+        )
+        assert seed_run2["tenant_id"] == str(cred.tenant_id)
+        assert seed_run2["credential_id"] == str(cred.credential_id)
+        assert seed_run2["users_created"] == 0
+        assert seed_run2["conversations_started"] == 0
+
+        # Verify DB invariants preserved
+        async with app.state.session_factory() as session:
+            tenants_cnt = (await session.execute(select(Tenant))).scalars().all()
+            wake_brands = (
+                await session.execute(
+                    select(Brand).where(Brand.tenant_id == cred.tenant_id, Brand.name == "Wakefit")
+                )
+            ).scalars().all()
+            ops_user = (
+                await session.execute(
+                    select(User).where(User.email == "ritu.opshead@dellivery.example")
+                )
+            ).scalar_one()
+            all_users = (await session.execute(select(User).where(User.tenant_id == cred.tenant_id))).scalars().all()
+            all_convs = (
+                await session.execute(select(Conversation).where(Conversation.tenant_id == cred.tenant_id))
+            ).scalars().all()
+            assert len(tenants_cnt) == 1
+            assert len(wake_brands) == 1
+            assert wake_brands[0].id == wakefit_id
+            assert ops_user.password_hash == orig_pwd_hash  # existing user credentials preserved
+            assert len(all_users) == 3
+            assert len(all_convs) == 4  # 1 conversation per unique NDR event

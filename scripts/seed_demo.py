@@ -14,11 +14,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import secrets
 import sys
+import uuid
 from pathlib import Path
+from typing import Any
 
+import httpx
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -28,11 +32,11 @@ if str(BACKEND_DIR) not in sys.path:
 from app.agents.llm_adapter import LLMAdapter  # noqa: E402
 from app.agents.orchestrator import ConversationOrchestrator  # noqa: E402
 from app.core.auth import hash_password  # noqa: E402
-from app.core.config import get_settings  # noqa: E402
+from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.db import get_engine, get_session_factory  # noqa: E402
 from app.integrations.rate_limiter import SharedPostgresRateLimiter  # noqa: E402
 from app.integrations.tms_client import TmsClient  # noqa: E402
-from app.models.tables import Tenant, User  # noqa: E402
+from app.models.tables import Conversation, Tenant, User  # noqa: E402
 from app.services.events import TenantEventBus  # noqa: E402
 from app.services.ingestion import IngestionService  # noqa: E402
 from app.services.tenants import TenantService  # noqa: E402
@@ -40,9 +44,17 @@ from app.services.tms_outbox import TmsOutboxService  # noqa: E402
 from app.workers.job_queue import JobQueueService  # noqa: E402
 
 
-async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
-    settings = get_settings()
-    factory = get_session_factory()
+async def seed_demo(
+    *,
+    poll_pages: int = 1,
+    max_ndrs: int = 50,
+    tms_transport: httpx.AsyncBaseTransport | None = None,
+    settings_override: Settings | None = None,
+    session_factory_override: async_sessionmaker[AsyncSession] | None = None,
+) -> dict[str, Any]:
+    settings = settings_override or get_settings()
+    factory = session_factory_override or get_session_factory()
+    owns_engine = session_factory_override is None
     tenant_svc = TenantService(factory, settings)
     limiter = SharedPostgresRateLimiter(
         factory,
@@ -50,7 +62,7 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
         high_priority_reserve=settings.high_priority_reserve_rpm,
         low_priority_max=settings.low_priority_max_rpm,
     )
-    tms = TmsClient(base_url=settings.tms_base_url, rate_limiter=limiter)
+    tms = TmsClient(base_url=settings.tms_base_url, rate_limiter=limiter, transport=tms_transport)
     outbox = TmsOutboxService(factory, tms, settings)
     llm = LLMAdapter(settings)
     jq = JobQueueService(factory)
@@ -87,14 +99,21 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
             cred = None
 
         if cred is None:
+            existing_id = existing_tenant.id if existing_tenant is not None else None
             if settings.tms_api_key:
                 cred = await tenant_svc.create_tenant_with_key(
-                    name="dellivery-pilot", api_key=settings.tms_api_key, is_ephemeral=False
+                    name="dellivery-pilot",
+                    api_key=settings.tms_api_key,
+                    is_ephemeral=False,
+                    existing_tenant_id=existing_id,
                 )
             else:
                 t_resp = await tms.create_sandbox_tenant("dellivery-pilot")
                 cred = await tenant_svc.create_tenant_with_key(
-                    name="dellivery-pilot", api_key=t_resp["api_key"], is_ephemeral=False
+                    name="dellivery-pilot",
+                    api_key=t_resp["api_key"],
+                    is_ephemeral=False,
+                    existing_tenant_id=existing_id,
                 )
 
         # Seed 3 RBAC accounts using env-supplied credentials (fallback defaults ONLY when DEMO_AUTH_ENABLED=true)
@@ -113,23 +132,29 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
             ("fatima.agent@dellivery.example", "Fatima Khan", "ndr_agent", _resolve_pwd("SEED_AGENT_PASSWORD", "DemoAgent#2026")),
             ("karan.admin@dellivery.example", "Karan Patel", "admin", _resolve_pwd("SEED_ADMIN_PASSWORD", "DemoAdmin#2026")),
         ]
+        users_created = 0
         async with factory() as session:
             async with session.begin():
                 for email, name, role, pwd in demo_users:
-                    ex_u = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
-                    if ex_u is None:
-                        session.add(
-                            User(
-                                tenant_id=cred.tenant_id,
-                                email=email,
-                                name=name,
-                                role=role,
-                                password_hash=hash_password(pwd),
-                                is_active=True,
-                            )
+                    ins = await session.execute(
+                        pg_insert(User)
+                        .values(
+                            id=uuid.uuid4(),
+                            tenant_id=cred.tenant_id,
+                            email=email,
+                            name=name,
+                            role=role,
+                            password_hash=hash_password(pwd),
+                            is_active=True,
                         )
+                        .on_conflict_do_nothing(index_elements=["email"])
+                        .returning(User.id)
+                    )
+                    if ins.scalar_one_or_none() is not None:
+                        users_created += 1
 
         started_count = 0
+        upserted_count = 0
         if poll_pages > 0 and max_ndrs > 0:
             # Pull initial NDRs from live TMS sandbox safely within rate limits
             items = await tms.iter_all_open_ndrs(
@@ -142,7 +167,20 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
             )
             for item in items[:max_ndrs]:
                 res = await ingestion.upsert_ndr_record(tenant_id=cred.tenant_id, ndr_item=item)
-                if res.is_new_ndr:
+                upserted_count += 1
+                should_start = res.is_new_ndr
+                if not should_start:
+                    # Recover orphaned NDRs from partial earlier runs without duplicating conversations
+                    async with factory() as session:
+                        has_conv = (
+                            await session.execute(
+                                select(Conversation.id)
+                                .where(Conversation.ndr_event_id == res.ndr_event_id)
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        should_start = has_conv is None
+                if should_start:
                     await orch.start_conversation_for_ndr(
                         tenant_id=cred.tenant_id,
                         shipment_id=res.shipment_id,
@@ -155,13 +193,21 @@ async def seed_demo(*, poll_pages: int = 1, max_ndrs: int = 50) -> None:
                     started_count += 1
 
         print(
-            f"Seeded pilot tenant_id={cred.tenant_id}, users=3 (ops_head/ndr_agent/admin), "
-            f"new_ndrs_ingested={started_count}"
+            f"Seeded pilot tenant_id={cred.tenant_id}, users=3 (created={users_created}), "
+            f"ndrs_checked={upserted_count}, conversations_started={started_count}"
         )
+        return {
+            "tenant_id": str(cred.tenant_id),
+            "credential_id": str(cred.credential_id),
+            "users_created": users_created,
+            "ndrs_checked": upserted_count,
+            "conversations_started": started_count,
+        }
     finally:
         await llm.aclose()
         await tms.aclose()
-        await get_engine().dispose()
+        if owns_engine:
+            await get_engine().dispose()
 
 
 def main() -> None:
