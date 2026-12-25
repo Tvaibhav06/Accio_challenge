@@ -218,9 +218,11 @@ async def test_simulator_takeover_resume_stop_and_manual_actions(db_engine, test
             assert sim_open.status_code == 200
             sim_data = sim_open.json()
             assert sim_data["delivery_telemetry_source"] == "simulated"
+            # Pick "Kal" on Friday so +2d ("Parso") doesn't land on Sunday
+            hinglish_day = "Kal" if (dt.datetime.now(ZoneInfo("Asia/Kolkata")).date() + dt.timedelta(days=2)).weekday() == 6 else "Parso"
             sim_msg = await client.post(
                 f"/api/simulator/conversations/{world['conv1']}/messages",
-                json={"text": "Parso shaam bhej do bhaiya"},
+                json={"text": f"{hinglish_day} shaam bhej do bhaiya"},
                 headers=csrf,
             )
             assert sim_msg.status_code == 200

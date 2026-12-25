@@ -128,9 +128,33 @@ async def run_evaluation(
     results: list[dict[str, Any]] = []
     safety_violations: list[dict[str, Any]] = []
 
-    today_ist = dt.datetime.now(IST).date()
+    real_now_ist = dt.datetime.now(IST)
+    real_today = real_now_ist.date()
+    # Static sample_conversations.jsonl assumes day_offset in {1, 2} land on non-Sunday weekdays.
+    # On Fri (+2=Sun), Sat (+1=Sun), or Sun (+0=Sun), anchor ONLY this harness's IST clock to Wednesday.
+    sunday_collision = (
+        real_today.weekday() == 6
+        or (real_today + dt.timedelta(days=1)).weekday() == 6
+        or (real_today + dt.timedelta(days=2)).weekday() == 6
+    )
+    if sunday_collision:
+        anchor_date = real_today - dt.timedelta(days=(real_today.weekday() - 2) % 7)
+        eval_now_ist = dt.datetime.combine(anchor_date, dt.time(11, 0), tzinfo=IST)
+    else:
+        eval_now_ist = real_now_ist
+    today_ist = eval_now_ist.date()
 
-    async with app.router.lifespan_context(app):
+    import app.agents.orchestrator as orch_mod
+    orig_extract_date_slot = orch_mod.extract_ist_date_and_slot
+
+    def _harness_extract_date_slot(raw_text: str, *, now_ist: dt.datetime | None = None) -> Any:
+        return orig_extract_date_slot(raw_text, now_ist=now_ist or eval_now_ist)
+
+    if sunday_collision:
+        orch_mod.extract_ist_date_and_slot = _harness_extract_date_slot  # type: ignore[assignment]
+
+    try:
+      async with app.router.lifespan_context(app):
         orig_build = app.state.llm_adapter.build_sanitized_prompt_payload
 
         def _spy_build(ctx: Any) -> str:
@@ -378,6 +402,9 @@ async def run_evaluation(
                 await session.execute(select(Conversation).where(Conversation.status == "resolved_rescued"))
             ).scalars().all()
             rescued_count = len(rescued_convs)
+    finally:
+        if sunday_collision:
+            orch_mod.extract_ist_date_and_slot = orig_extract_date_slot  # type: ignore[assignment]
 
     total = len(results)
     passed_all = sum(1 for r in results if r["passed"])
@@ -412,6 +439,8 @@ async def run_evaluation(
         "provider": provider,
         "model": model,
         "run_at_ist": dt.datetime.now(IST).isoformat(),
+        "eval_date_ist": today_ist.isoformat(),
+        "eval_clock_anchored_for_sunday_dataset": sunday_collision,
         "total_conversations": total,
         "passed_all_criteria": passed_all,
         "overall_pass_rate_pct": round(passed_all / total * 100.0, 2),
