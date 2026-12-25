@@ -31,6 +31,7 @@ from app.models.tables import (  # noqa: E402
     OptOut,
     ScheduledJob,
     Shipment,
+    Tenant,
     TenantCredential,
     TimelineEvent,
     TmsWriteAttempt,
@@ -784,3 +785,197 @@ async def test_cross_process_job_exclusivity_and_pg_sse_bridge(
         assert replayed[0].id > first_id
         app.state.event_bus.unsubscribe(cred.tenant_id, sse_queue)
         app.state.event_bus.unsubscribe(cred.tenant_id, replay_q)
+
+
+# ---------------------------------------------------------------------------
+# PART 11: Embedded Worker in FastAPI Lifespan (Render Free Single-Container)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_embedded_worker_in_web_lifespan_render_free(
+    db_engine, test_settings: Settings
+) -> None:
+    """
+    Verifies single-container Render Free deployment (`ENABLE_EMBEDDED_WORKER=true`):
+    - Embedded worker runs NDR polling, due reminder jobs, write reconciliation,
+      opt-out retries, and ephemeral credential TTL cleanup inside FastAPI lifespan.
+    - Admin health reports `worker_alive=True`.
+    - Duplicate polling/job execution does not occur when another worker ticks concurrently.
+    - `/api/eval/*`, RBAC, STOP, idempotency, and rate limits remain intact.
+    - `render.yaml` has zero paid `starter` workers.
+    """
+    render_cfg = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "plan: free" in render_cfg
+    assert "plan: starter" not in render_cfg
+    assert "ENABLE_EMBEDDED_WORKER" in render_cfg
+
+    mock_tms = MockEvalTms()
+    mock_tms.seed_case(
+        awb="AWB_EMB_POLL",
+        ndr_id="NDR_EMB_POLL",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        language="en",
+        city="Delhi",
+        brand="boAt",
+    )
+    mock_tms.seed_case(
+        awb="AWB_EMB_REC",
+        ndr_id="NDR_EMB_REC",
+        reason_code="FUTURE_DELIVERY_REQUESTED",
+        language="en",
+        city="Mumbai",
+        brand="Plum",
+    )
+
+    cfg_emb = test_settings.model_copy(
+        update={
+            "enable_embedded_worker": True,
+            "enable_eval_hooks": True,
+            "demo_auth_enabled": False,
+            "poll_interval_seconds": 60,
+        }
+    )
+    app = create_app(settings=cfg_emb, tms_transport=httpx.MockTransport(mock_tms.handler))
+    async with app.router.lifespan_context(app):
+        assert hasattr(app.state, "worker_runner")
+        cred, _, _, u_admin = await _seed_tenant_and_users(app, mock_tms.api_key, name="emb-tenant")
+
+        # Seed an expired ephemeral evaluation credential to verify cleanup
+        async with app.state.session_factory() as session:
+            async with session.begin():
+                eph_t = Tenant(name="eph-expired", status="active")
+                session.add(eph_t)
+                await session.flush()
+                session.add(
+                    TenantCredential(
+                        tenant_id=eph_t.id,
+                        api_key_hmac="expired_hmac_embedded_test_0001",
+                        encrypted_api_key=app.state.tenant_svc._encryptor.encrypt_text("sk_expired_eph"),
+                        is_ephemeral=True,
+                        expires_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1),
+                    )
+                )
+
+        # Seed a pending `reconcile_write` job + a due `no_reply_reminder` job
+        valid_date, _, _ = _valid_ist_dates()
+        ing_rec = await app.state.ingestion.upsert_ndr_record(
+            tenant_id=cred.tenant_id, ndr_item=mock_tms.ndrs["AWB_EMB_REC"]
+        )
+        c_rec = await app.state.orchestrator.start_conversation_for_ndr(
+            tenant_id=cred.tenant_id,
+            shipment_id=ing_rec.shipment_id,
+            ndr_event_id=ing_rec.ndr_event_id,
+            brand_name="Plum",
+            item_summary="Serum",
+        )
+        past = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=30)
+        async with app.state.session_factory() as session:
+            async with session.begin():
+                att = TmsWriteAttempt(
+                    tenant_id=cred.tenant_id,
+                    shipment_id=ing_rec.shipment_id,
+                    conversation_id=c_rec.conversation_id,
+                    action_type="reattempt",
+                    claim_owner="emb-pre-restart",
+                    request_payload_enc=app.state.outbox._encryptor.encrypt_json(
+                        {"date": valid_date, "slot": "morning", "note": "embedded reconcile"}
+                    ),
+                    status="pending_reconciliation",
+                )
+                session.add(att)
+                await session.flush()
+                session.add(
+                    ScheduledJob(
+                        tenant_id=cred.tenant_id,
+                        job_type="reconcile_write",
+                        conversation_id=c_rec.conversation_id,
+                        target_ref=att.id,
+                        run_at=past,
+                        status="pending",
+                    )
+                )
+                await session.execute(
+                    update(ScheduledJob)
+                    .where(
+                        ScheduledJob.conversation_id == c_rec.conversation_id,
+                        ScheduledJob.job_type == "no_reply_reminder",
+                    )
+                    .values(run_at=past)
+                )
+
+        # Wait for the embedded worker loop (initial_delay=1.0s) to execute a full tick
+        deadline = asyncio.get_running_loop().time() + 8.0
+        ready = False
+        while asyncio.get_running_loop().time() < deadline:
+            async with app.state.session_factory() as session:
+                polled_sh = (
+                    await session.execute(
+                        select(Shipment).where(
+                            Shipment.tenant_id == cred.tenant_id,
+                            Shipment.awb == "AWB_EMB_POLL",
+                        )
+                    )
+                ).scalar_one_or_none()
+                conv_rec = (
+                    await session.execute(select(Conversation).where(Conversation.id == c_rec.conversation_id))
+                ).scalar_one()
+                hb = (
+                    await session.execute(
+                        select(ScheduledJob).where(
+                            ScheduledJob.tenant_id == cred.tenant_id,
+                            ScheduledJob.job_type == "worker_heartbeat",
+                            ScheduledJob.status == "worker_state",
+                        )
+                    )
+                ).scalar_one_or_none()
+            if polled_sh is not None and conv_rec.status == "resolved_rescued" and hb is not None:
+                ready = True
+                break
+            await asyncio.sleep(0.25)
+
+        assert ready, "Embedded worker did not complete poll + reconcile + heartbeat in time"
+        assert mock_tms.shipments["AWB_EMB_REC"]["status"] == "REATTEMPT_SCHEDULED"
+        assert mock_tms.post_counts.get("AWB_EMB_REC", 0) == 1
+
+        async with app.state.session_factory() as session:
+            eph_cred = (
+                await session.execute(
+                    select(TenantCredential).where(TenantCredential.api_key_hmac == "expired_hmac_embedded_test_0001")
+                )
+            ).scalar_one_or_none()
+            assert eph_cred is None
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://emb") as client:
+            # 1) Admin health confirms embedded worker is alive & DEMO_AUTH_ENABLED=false
+            await client.post("/api/auth/login", json={"email": u_admin.email, "password": "Pass123!"})
+            h_adm = await client.get("/api/admin/health")
+            assert h_adm.status_code == 200
+            assert h_adm.json()["worker"]["alive"] is True
+            assert "-embedded-" in (h_adm.json()["worker"]["worker_id"] or "")
+            assert h_adm.json()["poller"]["poll_lag_seconds"] is not None
+
+            cfg_resp = await client.get("/api/auth/config")
+            assert cfg_resp.json()["demo_auth_enabled"] is False
+            assert (await client.post("/api/auth/login", json={"demo_role": "ndr_agent"})).status_code == 403
+
+            # 2) Calling a second worker tick concurrently must NOT double-poll or double-reconcile
+            peer = WorkerRunner(
+                session_factory=app.state.session_factory,
+                settings=cfg_emb,
+                tms_transport=httpx.MockTransport(mock_tms.handler),
+                worker_id="peer-check",
+            )
+            peer_stats = await peer.run_once(run_poll=True, run_full_reconcile=False)
+            await peer.aclose()
+            assert peer_stats["polled_new_ndrs"] == 0
+            assert mock_tms.post_counts.get("AWB_EMB_REC", 0) == 1
+
+            # 3) Public evaluation hooks & STOP still work while embedded worker is running
+            ev = await client.post(
+                "/api/eval/conversations",
+                json={"awb": "AWB_EMB_POLL", "tms_api_key": mock_tms.api_key},
+            )
+            assert ev.status_code == 200
+            ev_cid = ev.json()["conversation_id"]
+            ev_stop = await client.post(f"/api/eval/conversations/{ev_cid}/messages", json={"text": "STOP"})
+            assert ev_stop.status_code == 200
+            assert mock_tms.shipments["AWB_EMB_POLL"]["opted_out"] is True

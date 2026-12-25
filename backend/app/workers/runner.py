@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 import httpx
-from sqlalchemy import desc, select, update
+from sqlalchemy import desc, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.llm_adapter import LLMAdapter
@@ -60,29 +60,40 @@ class WorkerRunner:
         tms_transport: httpx.AsyncBaseTransport | None = None,
         llm_transport: httpx.AsyncBaseTransport | None = None,
         worker_id: str | None = None,
+        rate_limiter: SharedPostgresRateLimiter | None = None,
+        tms_client: TmsClient | None = None,
+        outbox: TmsOutboxService | None = None,
+        llm_adapter: LLMAdapter | None = None,
+        job_queue: JobQueueService | None = None,
+        tenant_svc: TenantService | None = None,
+        orchestrator: ConversationOrchestrator | None = None,
+        ingestion: IngestionService | None = None,
+        event_bus: TenantEventBus | None = None,
+        owns_clients: bool = True,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings
         self._worker_id = worker_id or f"{settings.worker_id}-pid{os.getpid()}"
+        self._owns_clients = owns_clients
         self._encryptor = FieldEncryptor(settings.key_encryption_secret)
-        self._events = TenantEventBus(session_factory=session_factory)
-        self._rate_limiter = SharedPostgresRateLimiter(
+        self._events = event_bus or TenantEventBus(session_factory=session_factory)
+        self._rate_limiter = rate_limiter or SharedPostgresRateLimiter(
             session_factory,
             rpm_ceiling=settings.tms_rpm_ceiling,
             high_priority_reserve=settings.high_priority_reserve_rpm,
             low_priority_max=settings.low_priority_max_rpm,
         )
-        self._tms = TmsClient(
+        self._tms = tms_client or TmsClient(
             base_url=settings.tms_base_url,
             rate_limiter=self._rate_limiter,
             timeout_seconds=settings.tms_request_timeout_seconds,
             transport=tms_transport,
         )
-        self._outbox = TmsOutboxService(session_factory, self._tms, settings)
-        self._llm = LLMAdapter(settings, transport=llm_transport)
-        self._jobs = JobQueueService(session_factory)
-        self._tenant_svc = TenantService(session_factory, settings)
-        self._orchestrator = ConversationOrchestrator(
+        self._outbox = outbox or TmsOutboxService(session_factory, self._tms, settings)
+        self._llm = llm_adapter or LLMAdapter(settings, transport=llm_transport)
+        self._jobs = job_queue or JobQueueService(session_factory)
+        self._tenant_svc = tenant_svc or TenantService(session_factory, settings)
+        self._orchestrator = orchestrator or ConversationOrchestrator(
             session_factory=session_factory,
             tms_client=self._tms,
             outbox=self._outbox,
@@ -91,7 +102,7 @@ class WorkerRunner:
             settings=settings,
             event_bus=self._events,
         )
-        self._ingestion = IngestionService(
+        self._ingestion = ingestion or IngestionService(
             session_factory=session_factory,
             tms_client=self._tms,
             orchestrator=self._orchestrator,
@@ -100,8 +111,69 @@ class WorkerRunner:
         )
 
     async def aclose(self) -> None:
-        await self._llm.aclose()
-        await self._tms.aclose()
+        if self._owns_clients:
+            await self._llm.aclose()
+            await self._tms.aclose()
+
+    async def _try_claim_poll_slot(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        marker_type: str,
+        min_interval_seconds: float,
+        now: dt.datetime,
+        ttl_seconds: int,
+    ) -> bool:
+        """
+        Atomically claim a tenant poll/reconcile interval using a transaction-scoped
+        PostgreSQL advisory lock + persistent `worker_state` timestamp row.
+        Prevents duplicate TMS polling across overlapping deploys or multiple loops.
+        """
+        lock_key = f"worker-poll:{tenant_id}:{marker_type}"
+        locked_until = now + dt.timedelta(seconds=ttl_seconds)
+        async with self._session_factory() as session:
+            async with session.begin():
+                got_lock = (
+                    await session.execute(
+                        text("SELECT pg_try_advisory_xact_lock(hashtext(:k))"),
+                        {"k": lock_key},
+                    )
+                ).scalar_one()
+                if not got_lock:
+                    return False
+
+                row = (
+                    await session.execute(
+                        select(ScheduledJob)
+                        .where(
+                            ScheduledJob.tenant_id == tenant_id,
+                            ScheduledJob.job_type == marker_type,
+                            ScheduledJob.status == "worker_state",
+                        )
+                        .order_by(desc(ScheduledJob.run_at))
+                    )
+                ).scalars().first()
+                if row is not None and (now - row.run_at).total_seconds() < min_interval_seconds:
+                    return False
+
+                if row is None:
+                    session.add(
+                        ScheduledJob(
+                            tenant_id=tenant_id,
+                            job_type=marker_type,
+                            run_at=now,
+                            status="worker_state",
+                            worker_id=self._worker_id,
+                            locked_until=locked_until,
+                            attempts=1,
+                        )
+                    )
+                else:
+                    row.run_at = now
+                    row.worker_id = self._worker_id
+                    row.locked_until = locked_until
+                    row.attempts += 1
+                return True
 
     async def _record_worker_marker(
         self,
@@ -408,20 +480,14 @@ class WorkerRunner:
 
             if run_poll:
                 try:
-                    # Respect configured poll interval using persistent marker
-                    async with self._session_factory() as session:
-                        last_poll = (
-                            await session.execute(
-                                select(ScheduledJob.run_at)
-                                .where(
-                                    ScheduledJob.tenant_id == tenant.id,
-                                    ScheduledJob.job_type == "incremental_poll",
-                                    ScheduledJob.status == "worker_state",
-                                )
-                                .order_by(desc(ScheduledJob.run_at))
-                            )
-                        ).scalars().first()
-                    if last_poll is None or (now - last_poll).total_seconds() >= self._settings.poll_interval_seconds:
+                    claimed = await self._try_claim_poll_slot(
+                        tenant_id=tenant.id,
+                        marker_type="incremental_poll",
+                        min_interval_seconds=float(self._settings.poll_interval_seconds),
+                        now=now,
+                        ttl_seconds=max(120, self._settings.poll_interval_seconds * 2),
+                    )
+                    if claimed:
                         res = await self._ingestion.poll_incremental(
                             tenant_id=tenant.id,
                             credential_id=cred.credential_id,
@@ -430,33 +496,29 @@ class WorkerRunner:
                             auto_start_conversations=True,
                         )
                         polled_new += res["new_ndrs"]
-                        await self._record_worker_marker(
-                            tenant_id=tenant.id,
-                            marker_type="incremental_poll",
-                            now=now,
-                            ttl_seconds=max(120, self._settings.poll_interval_seconds * 2),
-                        )
                 except Exception as exc:
                     logger.warning("worker_poll_error", tenant_id=str(tenant.id), error=type(exc).__name__)
 
             if run_full_reconcile:
                 try:
-                    items = await self._tms.iter_all_open_ndrs(
-                        tenant_id=tenant.id,
-                        credential_id=cred.credential_id,
-                        api_key=cred.api_key,
-                        per_page=50,
-                        max_pages=None,
-                        priority="low",
-                    )
-                    for item in items:
-                        await self._ingestion.upsert_ndr_record(tenant_id=tenant.id, ndr_item=item)
-                    await self._record_worker_marker(
+                    claimed_full = await self._try_claim_poll_slot(
                         tenant_id=tenant.id,
                         marker_type="full_reconcile",
+                        min_interval_seconds=float(self._settings.full_reconcile_interval_minutes * 60),
                         now=now,
                         ttl_seconds=max(3600, self._settings.full_reconcile_interval_minutes * 120),
                     )
+                    if claimed_full:
+                        items = await self._tms.iter_all_open_ndrs(
+                            tenant_id=tenant.id,
+                            credential_id=cred.credential_id,
+                            api_key=cred.api_key,
+                            per_page=50,
+                            max_pages=None,
+                            priority="low",
+                        )
+                        for item in items:
+                            await self._ingestion.upsert_ndr_record(tenant_id=tenant.id, ndr_item=item)
                 except Exception as exc:
                     logger.warning("worker_full_reconcile_error", tenant_id=str(tenant.id), error=type(exc).__name__)
 
@@ -466,6 +528,41 @@ class WorkerRunner:
             "expired_creds_cleaned": expired_cleaned,
             "polled_new_ndrs": polled_new,
         }
+
+
+    async def run_loop(
+        self,
+        stop_event: asyncio.Event,
+        *,
+        interval_seconds: float = 5.0,
+        initial_delay_seconds: float = 0.0,
+    ) -> None:
+        """Run worker ticks until `stop_event` is set, usable standalone or embedded in FastAPI."""
+        if initial_delay_seconds > 0:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=initial_delay_seconds)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+        last_full = dt.datetime.now(dt.timezone.utc)
+        logger.info("worker_runner_started", worker_id=self._worker_id, embedded=not self._owns_clients)
+        while not stop_event.is_set():
+            now = dt.datetime.now(dt.timezone.utc)
+            do_full = (
+                (now - last_full).total_seconds() >= self._settings.full_reconcile_interval_minutes * 60
+            )
+            try:
+                await self.run_once(run_poll=True, run_full_reconcile=do_full)
+                if do_full:
+                    last_full = now
+            except Exception as exc:
+                logger.warning("worker_loop_iteration_error", error=type(exc).__name__)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                continue
+        logger.info("worker_runner_stopped", worker_id=self._worker_id)
 
 
 async def run_worker_forever(settings: Settings | None = None) -> None:
@@ -487,26 +584,11 @@ async def run_worker_forever(settings: Settings | None = None) -> None:
             except NotImplementedError:
                 pass
 
-    last_full = dt.datetime.now(dt.timezone.utc)
-    logger.info("worker_runner_started", worker_id=runner._worker_id)
     try:
-        while not stop_event.is_set():
-            now = dt.datetime.now(dt.timezone.utc)
-            do_full = (now - last_full).total_seconds() >= cfg.full_reconcile_interval_minutes * 60
-            try:
-                await runner.run_once(run_poll=True, run_full_reconcile=do_full)
-                if do_full:
-                    last_full = now
-            except Exception as exc:
-                logger.warning("worker_loop_iteration_error", error=type(exc).__name__)
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                continue
+        await runner.run_loop(stop_event, interval_seconds=5.0, initial_delay_seconds=0.0)
     finally:
         await runner.aclose()
         await engine.dispose()
-        logger.info("worker_runner_stopped")
 
 
 def main() -> None:

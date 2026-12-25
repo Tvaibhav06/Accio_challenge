@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     cors_origins: str = Field(default="http://localhost:5173,http://localhost:8000")
 
     # Worker config
+    enable_embedded_worker: bool = Field(default=False)
     worker_id: str = Field(default="worker-local-1")
     worker_lease_seconds: int = Field(default=60)
 

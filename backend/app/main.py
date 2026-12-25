@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import os
 from contextlib import asynccontextmanager
 
 from pathlib import Path
@@ -28,6 +31,7 @@ from app.services.ingestion import IngestionService
 from app.services.tenants import TenantService
 from app.services.tms_outbox import TmsOutboxService
 from app.workers.job_queue import JobQueueService
+from app.workers.runner import WorkerRunner
 
 logger = get_logger("main")
 
@@ -98,8 +102,45 @@ def create_app(
         app_inst.state.orchestrator = orchestrator
         app_inst.state.ingestion = ingestion
 
-        logger.info("backend_started", enable_eval_hooks=cfg.enable_eval_hooks, llm_provider=cfg.llm_provider)
+        worker_stop = asyncio.Event()
+        worker_task: asyncio.Task[None] | None = None
+        if cfg.enable_embedded_worker:
+            embedded_worker = WorkerRunner(
+                session_factory=session_factory,
+                settings=cfg,
+                worker_id=f"{cfg.worker_id}-embedded-pid{os.getpid()}",
+                rate_limiter=rate_limiter,
+                tms_client=tms_client,
+                outbox=outbox,
+                llm_adapter=llm_adapter,
+                job_queue=job_queue,
+                tenant_svc=tenant_svc,
+                orchestrator=orchestrator,
+                ingestion=ingestion,
+                event_bus=event_bus,
+                owns_clients=False,
+            )
+            app_inst.state.worker_runner = embedded_worker
+            worker_task = asyncio.create_task(
+                embedded_worker.run_loop(worker_stop, interval_seconds=5.0, initial_delay_seconds=1.0),
+                name="embedded-worker-loop",
+            )
+
+        logger.info(
+            "backend_started",
+            enable_eval_hooks=cfg.enable_eval_hooks,
+            llm_provider=cfg.llm_provider,
+            enable_embedded_worker=cfg.enable_embedded_worker,
+        )
         yield
+        if worker_task is not None:
+            worker_stop.set()
+            try:
+                await asyncio.wait_for(worker_task, timeout=5.0)
+            except asyncio.TimeoutError:
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker_task
         await event_bus.stop_pg_listener()
         await llm_adapter.aclose()
         await tms_client.aclose()
